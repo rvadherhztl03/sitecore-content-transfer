@@ -1140,7 +1140,7 @@ describe('Flow', () => {
       fireEvent.click(start());
       expect(await screen.findByRole('heading', { level: 1, name: 'Language copied' })).toBeInTheDocument();
       const backup = [{ itemPath: HOME, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }];
-      expect(lib.languageSteps).toHaveBeenCalledWith(DEV, [QA], 'zh-CN', false, [QA]);
+      expect(lib.languageSteps).toHaveBeenCalledWith(DEV, [QA], 'Chinese (zh-CN)', false, [QA]);
       expect(lib.runLanguageCopy).toHaveBeenCalledWith(
         expect.anything(),
         { source: DEV, targets: [{ env: QA, backup }], trees: [newTree(HOME)], language: 'zh-CN', languageLabel: 'Chinese (zh-CN)', publish: false },
@@ -1172,7 +1172,7 @@ describe('Flow', () => {
       click('Try again');
       expect(await screen.findByRole('heading', { level: 1, name: 'Language copied' })).toBeInTheDocument();
       expect(vi.mocked(lib.runLanguageCopy).mock.calls[1][1].targets).toEqual([{ env: PROD, only: [HOME_ROW.itemId] }]);
-      expect(lib.languageSteps).toHaveBeenLastCalledWith(DEV, [PROD], 'zh-CN', false, []);
+      expect(lib.languageSteps).toHaveBeenLastCalledWith(DEV, [PROD], 'Chinese (zh-CN)', false, []);
       // Both backups from the first run can still be restored: both targets were written.
       expect(screen.getByRole('button', { name: 'Restore Acme · QA' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Restore Acme Production' })).toBeInTheDocument();

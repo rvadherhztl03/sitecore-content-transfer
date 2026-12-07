@@ -192,7 +192,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
       ? retry.filter((r) => r.failed.length).map((r) => ({ env: r.target, only: r.failed.map((f) => f.itemId) }))
       : targets.map((env) => ({ env, backup: backupOn ? backupTrees(env) : undefined }));
     const envs = plan.map((t) => t.env);
-    const { labels, writeAt } = languageSteps(src, envs, lang.code, publish, plan.filter((t) => t.backup?.length).map((t) => t.env));
+    const { labels, writeAt } = languageSteps(src, envs, lang.label, publish, plan.filter((t) => t.backup?.length).map((t) => t.env));
     setLayout({ firstImport: 0, importAt: writeAt, doneAt: writeAt });
     setWithPublish(publish);
     setRanLanguage(lang);
