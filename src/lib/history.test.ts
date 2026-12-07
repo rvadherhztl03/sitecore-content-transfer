@@ -207,6 +207,23 @@ describe('withHistory', () => {
     expect(entriesIn(store, 'ctx-qa')[0].result).toBe('fail');
   });
 
+  it('records a language run with its language, each target by its write step', async () => {
+    const store = historyStore('ctx-qa', 'ctx-prod');
+    const { client } = fakeClient({ [GQL]: historyReply(store), 'host.user': () => ({ data: USER }) });
+    // Read at 0, write QA at 1, write Prod at 2: QA wrote everything, Prod had a failure.
+    const copy = async (cb: RunCallbacks) => {
+      cb.onStepChange(0, 'done');
+      cb.onStepChange(1, 'running'), cb.onStepChange(1, 'done');
+      cb.onStepChange(2, 'running'), cb.onStepChange(2, 'fail');
+      return false;
+    };
+    const language = { kind: 'language', language: 'zh-CN', source: DEV, targets: [QA, PROD], importAt: [1, 2], items: [HOME] } as const;
+    await withHistory(client, language, copy)(callbacks().cb, new AbortController().signal);
+    await vi.waitFor(() => expect(entriesIn(store, 'ctx-prod')).toHaveLength(1));
+    expect(entriesIn(store, 'ctx-qa')[0]).toMatchObject({ kind: 'language', language: 'zh-CN', target: 'QA', result: 'success' });
+    expect(entriesIn(store, 'ctx-prod')[0]).toMatchObject({ kind: 'language', language: 'zh-CN', result: 'fail' });
+  });
+
   it('keeps an install count given up front', async () => {
     const store = historyStore('ctx-qa');
     const { client } = fakeClient({ [GQL]: historyReply(store), 'host.user': () => ({ data: USER }) });

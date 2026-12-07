@@ -34,6 +34,13 @@ describe('SelectionQueue', () => {
     expect(screen.getByLabelText('If /sitecore/content/Acme/Home exists')).toHaveTextContent('Replace it and everything below');
   });
 
+  it('in language mode, keeps each row\'s scope but has no "If it exists" choice', () => {
+    render(<SelectionQueue trees={[newTree('/sitecore/content/Acme/Home')]} onChange={vi.fn()} languageMode />);
+    expect(screen.getByRole('radiogroup', { name: 'Include for /sitecore/content/Acme/Home' })).toBeInTheDocument();
+    expect(screen.queryByText('If it exists')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('If /sitecore/content/Acme/Home exists')).not.toBeInTheDocument();
+  });
+
   it('removes a row', () => {
     const onChange = setup();
     fireEvent.click(screen.getByRole('button', { name: 'Remove /a' }));

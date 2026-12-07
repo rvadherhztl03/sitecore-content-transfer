@@ -1,10 +1,14 @@
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
 import type { DataTree, RunCallbacks, StepStatus } from '@/lib/transfer';
 
-/** One run as recorded on a target. `source` is left out for an install, `by` when the host doesn't say who ran it. */
+/**
+ * One run as recorded on a target. `source` is left out for an install, `by` when the host doesn't say who ran it.
+ * `language`: the code of the one language a `language` run copied.
+ */
 export type HistoryEntry = {
   id: string;
-  kind: 'transfer' | 'install';
+  kind: 'transfer' | 'install' | 'language';
+  language?: string;
   /** When the run started, as an ISO date. */
   at: string;
   by?: string;
@@ -110,9 +114,10 @@ async function currentUser(client: SdkClient): Promise<string | undefined> {
 
 type Exec = (cb: RunCallbacks, signal: AbortSignal) => Promise<boolean>;
 
-/** What withHistory records of a run. `importAt[k]` is the index of `targets[k]`'s import step. */
+/** What withHistory records of a run. `importAt[k]` is the index of `targets[k]`'s import step (a language run's write step). */
 export type RunRecord = {
   kind: HistoryEntry['kind'];
+  language?: string;
   source?: Env;
   targets: Env[];
   importAt: number[];
@@ -124,7 +129,7 @@ export type RunRecord = {
 /**
  * Wraps a run's `exec` so that, once it ends, the run is recorded on each target whose import step started (before
  * that, nothing was written there). A target counts as a success when the run succeeded or its Verify step, right after
- * its import, finished: in a run that stopped on a later target it got the content. Recording runs in the background,
+ * its import, finished (a language run: its write step): in a run that stopped on a later target it got the content. Recording runs in the background,
  * so it never delays or fails the run; a target it can't record on gets one warning in the run's log.
  */
 export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): Exec {
@@ -154,17 +159,20 @@ export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): E
       const entry = {
         id: crypto.randomUUID().replace(/-/g, ''),
         kind: record.kind,
+        language: record.language,
         at: at.toISOString(),
         source: record.source?.name,
         items: record.items,
         tookMs: Date.now() - at.getTime(),
         itemCount,
       } as const;
+      // A language run has no Verify step: its write step finishing is what counts.
+      const doneAt = record.kind === 'language' ? 0 : 1;
       if (reached.length) {
         void currentUser(client).then((by) =>
           Promise.all(
             reached.map(({ env, importAt }) =>
-              addEntry(client, env, { ...entry, by, target: env.name, result: ok || status.get(importAt + 1) === 'done' ? 'success' : 'fail' }).then(
+              addEntry(client, env, { ...entry, by, target: env.name, result: ok || status.get(importAt + doneAt) === 'done' ? 'success' : 'fail' }).then(
                 () => cb.onLog(`Saved this run to ${env.name}'s history.`, 'info'),
                 (e) => cb.onLog(`Couldn't record this run in ${env.name}'s history: ${message(e)}`, 'warning'),
               ),
