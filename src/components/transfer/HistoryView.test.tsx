@@ -80,6 +80,19 @@ describe('HistoryView', () => {
     expect(within(row).getByText('Item + its children · Replace it and its children')).toBeInTheDocument();
   });
 
+  it('names the language of a language copy, and lists its items without an "if it exists" rule', async () => {
+    const store = historyStore('ctx-qa');
+    const { client } = fakeClient({ [GQL]: historyReply(store) });
+    await addEntry(client, QA, { ...NEWER, kind: 'language', language: 'zh-CN', result: 'fail', itemCount: undefined });
+    setup(historyReply(store));
+    const row = within(await runs()).getAllByRole('group')[0];
+    const summary = row.querySelector('summary')!.textContent;
+    expect(summary).toContain('2 items · zh-CN only');
+    expect(summary).toContain('Copy failed');
+    fireEvent.click(row.querySelector('summary')!);
+    expect(within(row).getByText('Item + everything below')).toBeInTheDocument();
+  });
+
   it('switches to another environment, which has nothing recorded yet', async () => {
     const { calls } = setup(historyReply(await seeded()));
     await runs();

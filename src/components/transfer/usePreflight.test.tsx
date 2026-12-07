@@ -94,6 +94,18 @@ describe('usePreflights side scans', () => {
     await settled(second.result, QA);
     expect(done(second.result.current![QA.id])).toMatchObject({ unapprovedError: 'Cannot query field', locked: [] });
   });
+
+  it("reads the related content in a language copy's language, and checks again when the language changes", async () => {
+    const { client, calls } = world();
+    const related = () => (calls as any[]).filter((c) => c.key === GQL && c.params.body.query.startsWith('query RelatedFields')).map((c) => c.params.body.query as string);
+    const { result, rerender } = renderHook((props) => usePreflights(client, DEV, [QA], [row(HOME)], props.language), { initialProps: { language: 'zh-CN' } });
+    await settled(result, QA);
+    expect(related()).toHaveLength(1);
+    expect(related()[0]).toContain('language: "zh-CN"');
+    rerender({ language: 'fr-FR' });
+    await waitFor(() => expect(related()).toHaveLength(2));
+    expect(related()[1]).toContain('language: "fr-FR"');
+  });
 });
 
 describe('usePreflights recheck', () => {

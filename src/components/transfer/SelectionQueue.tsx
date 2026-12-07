@@ -10,11 +10,12 @@ import type { DataTree, MergeStrategy, Scope } from '@/lib/transfer';
 import { mdiClose } from '@mdi/js';
 import { useRef, useState } from 'react';
 
-type Props = { trees: DataTree[]; onChange(trees: DataTree[]): void; disabled?: boolean };
+/** `languageMode`: a one-language copy, which has no "If it exists" choice (it only adds or updates versions). */
+type Props = { trees: DataTree[]; onChange(trees: DataTree[]): void; disabled?: boolean; languageMode?: boolean };
 
 const BTN = 'h-9 rounded-lg px-3 pointer-coarse:h-11';
 
-export function SelectionQueue({ trees, onChange, disabled }: Props) {
+export function SelectionQueue({ trees, onChange, disabled, languageMode }: Props) {
   const [path, setPath] = useState('');
   const [error, setError] = useState<string | null>(null);
   // What loading a module file skipped or approximated.
@@ -160,21 +161,23 @@ export function SelectionQueue({ trees, onChange, disabled }: Props) {
                     disabled={disabled}
                     onChange={(v) => update(i, withScope(t, v as Scope))}
                   />
-                  <div className="text-muted-foreground flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-sm">
-                    <span className="shrink-0">If it exists</span>
-                    <Select value={t.mergeStrategy} disabled={disabled} onValueChange={(v) => update(i, { mergeStrategy: v as MergeStrategy })}>
-                      <SelectTrigger aria-label={`If ${t.itemPath} exists`} className="max-w-full min-w-0 rounded-lg text-sm data-[size=default]:pointer-coarse:h-11 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate">
-                        <SelectValue>{labelOf(mergesFor(t.scope), t.mergeStrategy)}</SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {mergesFor(t.scope).map((m) => (
-                          <SelectItem key={m.value} value={m.value}>
-                            {m.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
+                  {!languageMode && (
+                    <div className="text-muted-foreground flex max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-sm">
+                      <span className="shrink-0">If it exists</span>
+                      <Select value={t.mergeStrategy} disabled={disabled} onValueChange={(v) => update(i, { mergeStrategy: v as MergeStrategy })}>
+                        <SelectTrigger aria-label={`If ${t.itemPath} exists`} className="max-w-full min-w-0 rounded-lg text-sm data-[size=default]:pointer-coarse:h-11 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate">
+                          <SelectValue>{labelOf(mergesFor(t.scope), t.mergeStrategy)}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {mergesFor(t.scope).map((m) => (
+                            <SelectItem key={m.value} value={m.value}>
+                              {m.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
                 </div>
               </li>
             ))}

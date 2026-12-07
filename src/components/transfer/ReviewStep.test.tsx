@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ProdConfirm, ReviewStep, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import type { ItemCheck } from '@/lib/preflight';
 import type { Env } from '@/lib/sdk';
@@ -302,5 +303,131 @@ describe('ReviewStep locks, approval and languages', () => {
     const { client } = fakeClient({ 'xmc.sites.createLanguage': () => ({ data: {} }) });
     setup({ targets: [PROD], trees: [HOME], preflights: { [PROD.id]: done({ languages: [FR] }) }, client, prodChecked: [PROD.id] });
     expect(screen.getByRole('button', { name: 'Add it to Acme · Production' })).toBeEnabled();
+  });
+});
+
+describe('ReviewStep in a language copy', () => {
+  const LANG = { code: 'zh-CN', label: 'Chinese (zh-CN)' };
+  const API = { itemLanguageArg: true, itemVersionField: true, addVersion: { name: 'addItemVersion', inputs: ['itemId', 'language'] }, updateInputs: ['itemId', 'language', 'fields'], itemFieldFields: ['name', 'value'] };
+  const ok = { status: 'done', api: API, gaps: [] } as const;
+  const row = (path: string, action: 'add' | 'update' | 'skip', reason?: 'noSourceVersion' | 'notOnTarget' | 'otherItem') => ({ itemId: path, path, action, reason });
+  const pages = (n: number) => Array.from({ length: n }, (_, i) => row(`${HOME.itemPath}/Page ${i + 1}`, 'add'));
+  const plan = (rows: ReturnType<typeof row>[], extra: Partial<LanguagePlan> = {}): LanguagePlan => ({
+    probes: { [DEV.id]: ok, [QA.id]: ok },
+    targets: { [QA.id]: { status: 'done', rows, truncated: false } },
+    ...extra,
+  });
+  const ROWS = [
+    row(HOME.itemPath, 'update'),
+    row(HERO.itemPath, 'add'),
+    row('/sitecore/content/Acme/Old', 'skip', 'noSourceVersion'),
+    row('/sitecore/content/Acme/Gone', 'skip', 'notOnTarget'),
+    row('/sitecore/content/Acme/Other', 'skip', 'otherItem'),
+  ];
+  const copy = (p?: LanguagePlan, props: Partial<React.ComponentProps<typeof ReviewStep>> = {}) => setup({ language: { ...LANG, plan: p }, ...props });
+
+  it('says only the language is written, and drops the "If it exists" column and the tree warning', () => {
+    copy(plan(ROWS));
+    expect(screen.getByRole('heading', { level: 1, name: 'Ready to copy Chinese (zh-CN)' })).toBeInTheDocument();
+    expect(screen.getByText('Nothing has been written yet. Only this language is written: other languages, shared fields and item IDs stay as they are.')).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: /If it exists/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/replaces everything below/)).not.toBeInTheDocument();
+    expect(screen.getByText('You can cancel at any time: the copy stops before its next item, and what it wrote stays.')).toBeInTheDocument();
+  });
+
+  it('counts and lists what each target gets: versions to add, to update, and skipped by reason', () => {
+    copy(plan(ROWS));
+    const qa = screen.getByRole('region', { name: 'Chinese (zh-CN) on Acme · QA' });
+    expect(within(qa).getByText('1 version to add · 1 to update · 3 skipped')).toBeInTheDocument();
+    expect(within(within(qa).getByRole('list', { name: 'Versions to add' })).getByText(HERO.itemPath)).toBeInTheDocument();
+    expect(within(within(qa).getByRole('list', { name: 'Versions to update' })).getByText(HOME.itemPath)).toBeInTheDocument();
+    expect(within(qa).getByRole('heading', { name: 'Skipped: No Chinese (zh-CN) version on Acme · Development (1)' })).toBeInTheDocument();
+    expect(within(qa).getByRole('heading', { name: 'Skipped: Not on Acme · QA (1)' })).toBeInTheDocument();
+    expect(within(within(qa).getByRole('list', { name: 'Skipped: A different item on Acme · QA' })).getByText('/sitecore/content/Acme/Other')).toBeInTheDocument();
+  });
+
+  it('shows 20 paths a list, then all of them on Show all', () => {
+    copy(plan(pages(25)));
+    const list = () => screen.getByRole('list', { name: 'Versions to add' });
+    expect(within(list()).getAllByRole('listitem')).toHaveLength(20);
+    const all = screen.getByRole('button', { name: 'Show all 25' });
+    expect(all).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(all);
+    expect(within(list()).getAllByRole('listitem')).toHaveLength(25);
+    fireEvent.click(screen.getByRole('button', { name: 'Show fewer' }));
+    expect(within(list()).getAllByRole('listitem')).toHaveLength(20);
+  });
+
+  it('notes a plan cut at 5,000 items', () => {
+    copy({ ...plan([]), targets: { [QA.id]: { status: 'done', rows: pages(1), truncated: true } } });
+    expect(screen.getByRole('note', { name: 'Only the first 5,000 items are copied.' })).toHaveTextContent('Your list covers more than that on Acme · Development. Copy the rest in another run.');
+  });
+
+  it('says when a target is still being planned, or why it could not be', () => {
+    const { rerender } = render(
+      <ReviewStep mode="transfer" source={DEV} targets={[QA]} database="master" trees={[HOME]} prodChecked={[]} onProdChecked={vi.fn()} onEdit={vi.fn()} language={{ ...LANG, plan: { ...plan([]), targets: { [QA.id]: { status: 'checking' } } } }} />,
+    );
+    expect(screen.getByRole('status')).toHaveTextContent('Planning the copy to Acme · QA…');
+    rerender(
+      <ReviewStep mode="transfer" source={DEV} targets={[QA]} database="master" trees={[HOME]} prodChecked={[]} onProdChecked={vi.fn()} onEdit={vi.fn()} language={{ ...LANG, plan: { ...plan([]), targets: { [QA.id]: { status: 'failed', error: 'Timeout' } } } }} />,
+    );
+    expect(screen.getByRole('note')).toHaveTextContent("Couldn't plan the copy to Acme · QA: Timeout. Start stays off.");
+  });
+
+  it('opens the field diff of an update in the language, on Show changes', async () => {
+    const { client, calls } = fakeClient({
+      'xmc.authoring.graphql': fieldDiffReply({ cd: { [HOME.itemPath]: { Title: '你好' } }, cq: { [HOME.itemPath]: { Title: '旧' } } }),
+    });
+    copy(plan(ROWS), { client });
+    // The items table has none of its own: the plan's update rows do.
+    expect(screen.getAllByRole('button', { name: /^Show changes/ })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: `Show changes to ${HOME.itemPath}` }));
+    expect(await screen.findByText('Acme · Development compared with Acme · QA: zh-CN, latest version. Revision and updated dates are left out.')).toBeInTheDocument();
+    expect(calls.map((c) => c.params.body.query)).toEqual([expect.stringContaining('language: "zh-CN"'), expect.stringContaining('language: "zh-CN"')]);
+  });
+
+  it('names what an environment can\'t do, or why it couldn\'t be checked, and says Start stays off', () => {
+    copy(plan(ROWS, { probes: { [DEV.id]: { status: 'failed', error: 'Introspection is off' }, [QA.id]: { status: 'done', api: API, gaps: ['read an item in a given language', 'add a version in a language'] } } }));
+    expect(screen.getByRole('note', { name: /^Couldn't check what Acme · Development's authoring API supports/ })).toHaveTextContent(
+      "Couldn't check what Acme · Development's authoring API supports: Introspection is off. Start stays off.",
+    );
+    expect(
+      within(screen.getByRole('region', { name: 'Chinese (zh-CN) on Acme · QA' })).getByRole('note', {
+        name: "Acme · QA's authoring API can't read an item in a given language and add a version in a language, so the copy can't run there. Start stays off.",
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows each environment\'s probe in a collapsed Authoring API support', () => {
+    copy(plan(ROWS, { probes: { [DEV.id]: ok, [QA.id]: { status: 'checking' } } }));
+    const details = screen.getByText('Authoring API support').closest('details')!;
+    expect(details).not.toHaveAttribute('open');
+    expect(details).toHaveTextContent('Acme · DevelopmentReads an item in a languageYes');
+    expect(details).toHaveTextContent('Adds a versionaddItemVersion(itemId, language)');
+    expect(details).toHaveTextContent('updateItem inputsitemId, language, fields');
+    expect(details).toHaveTextContent('MissingNothing');
+    expect(details).toHaveTextContent('Acme · QAChecking…');
+  });
+
+  it('names only the language being copied as missing on the target, and says Start waits for it', () => {
+    const DE = { code: 'de-DE', label: 'German (de-DE)', body: { languageCode: 'de', regionCode: 'DE' } };
+    const ZH = { code: 'zh-CN', label: 'Chinese (zh-CN)', body: { languageCode: 'zh', regionCode: 'CN' } };
+    const checks = new Map([[HOME.itemPath, { itemPath: HOME.itemPath, onSource: true, onTarget: 'same' as const, missingParents: [], otherParents: [], deleted: [] }]]);
+    const { client } = fakeClient({});
+    copy(plan(ROWS), { client, trees: [HOME], preflights: { [QA.id]: { status: 'done', checks, languages: [DE, ZH] } } });
+    const note = screen.getByRole('note', { name: "Language Acme · QA doesn't have" });
+    expect(note).toHaveTextContent("Acme · QA doesn't have Chinese (zh-CN), so nothing can be copied in it. Add it first: Start stays off until then.");
+    expect(note).not.toHaveTextContent('German');
+    expect(within(note).getByRole('button', { name: 'Add it to Acme · QA' })).toBeEnabled();
+  });
+
+  it('words the backup and publish choices for the language', () => {
+    copy(plan(ROWS), { backup: { targets: [QA], available: true, checked: true, onChange: vi.fn() }, publish: { checked: false, onChange: vi.fn() } });
+    expect(screen.getByRole('checkbox', { name: 'Back up Acme · QA first' })).toHaveAccessibleDescription(
+      'Saves the items this copy writes to on Acme · QA, in every language, as a package, so you can restore them with Install a package.',
+    );
+    expect(screen.getByRole('checkbox', { name: 'Publish Chinese (zh-CN) to Experience Edge when done' })).toHaveAccessibleDescription(
+      "Publishes the items this copy writes on Acme · QA, in Chinese (zh-CN) only, once it finishes. Skipped items aren't published.",
+    );
   });
 });

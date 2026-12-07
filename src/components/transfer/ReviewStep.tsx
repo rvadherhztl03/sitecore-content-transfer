@@ -1,8 +1,10 @@
 import { cancelNote, listOf, treeWarning } from '@/components/transfer/copy';
 import { EnvBadge } from '@/components/transfer/EnvironmentCards';
 import { ChangesToggle, FieldDiff } from '@/components/transfer/FieldDiff';
+import { ApiSupport, LanguageTarget, ProbeNote, type CopyLanguage } from '@/components/transfer/LanguagePlan';
 import { PageHeading } from '@/components/transfer/Layout';
 import { PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
+import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -69,32 +71,41 @@ function Choice({ title, hint, checked, onChange }: ChoiceProps) {
   );
 }
 
-/** `targets`: the ones it backs up when `available`, every target otherwise. */
-type BackupChoiceProps = { targets: Env[]; available: boolean; checked: boolean; onChange(v: boolean): void };
+/** `targets`: the ones it backs up when `available`, every target otherwise. `language`: the one language a copy writes. */
+type BackupChoiceProps = { targets: Env[]; available: boolean; checked: boolean; onChange(v: boolean): void; language?: string };
 
 /** "Back up <targets> first": on by default; when nothing on the targets would be overwritten, it says so instead. */
-export function BackupChoice({ targets, available, ...choice }: BackupChoiceProps) {
+export function BackupChoice({ targets, available, language, ...choice }: BackupChoiceProps) {
   const names = listOf(targets.map((t) => t.name));
   if (!available) return <p className="text-muted-foreground text-sm">{`Nothing on ${names} to back up.`}</p>;
+  const pkg = targets.length > 1 ? 'a package each' : 'a package';
   return (
     <Choice
       title={`Back up ${names} first`}
-      hint={`Saves what this transfer overwrites on ${names} as ${targets.length > 1 ? 'a package each' : 'a package'}, so you can restore it with Install a package. Large trees take longer.`}
+      hint={
+        language
+          ? `Saves the items this copy writes to on ${names}, in every language, as ${pkg}, so you can restore them with Install a package.`
+          : `Saves what this transfer overwrites on ${names} as ${pkg}, so you can restore it with Install a package. Large trees take longer.`
+      }
       {...choice}
     />
   );
 }
 
-type PublishChoiceProps = { targets: Env[]; checked: boolean; onChange(v: boolean): void };
+type PublishChoiceProps = { targets: Env[]; checked: boolean; onChange(v: boolean): void; language?: string };
 
 /** "Publish to Experience Edge when done": off by default, since it makes the content live. */
-export function PublishChoice({ targets, ...choice }: PublishChoiceProps) {
+export function PublishChoice({ targets, language, ...choice }: PublishChoiceProps) {
   const names = listOf(targets.map((t) => t.name));
   const each = targets.length > 1 ? 'each of them has' : `${names} has`;
   return (
     <Choice
-      title="Publish to Experience Edge when done"
-      hint={`Publishes the transferred items on ${names} once the import finishes, in every language ${each}. Only changed items are sent.`}
+      title={language ? `Publish ${language} to Experience Edge when done` : 'Publish to Experience Edge when done'}
+      hint={
+        language
+          ? `Publishes the items this copy writes on ${names}, in ${language} only, once it finishes. Skipped items aren't published.`
+          : `Publishes the transferred items on ${names} once the import finishes, in every language ${each}. Only changed items are sent.`
+      }
       {...choice}
     />
   );
@@ -149,14 +160,18 @@ type Props = {
   /** The "Back up <targets> first" choice (transfer only). */
   backup?: BackupChoiceProps;
   /** The "Publish to Experience Edge when done" choice (transfer only). */
-  publish?: Omit<PublishChoiceProps, 'targets'>;
+  publish?: Omit<PublishChoiceProps, 'targets' | 'language'>;
+  /** A one-language copy (transfer only): the language, and what each target gets. */
+  language?: CopyLanguage & { plan?: LanguagePlan };
   /** Reads field values for "Show changes" on items the transfer overwrites, and adds the languages a target lacks (transfer only). */
   client?: SdkClient;
 };
 
 /** What will be written, before it is: route, replace warning, production confirmation and the items. */
-export function ReviewStep({ mode, source, targets = [], database, trees, prodChecked, onProdChecked, onEdit, preflights, onTreesChange, backup, publish, client }: Props) {
+export function ReviewStep({ mode, source, targets = [], database, trees, prodChecked, onProdChecked, onEdit, preflights, onTreesChange, backup, publish, client, language }: Props) {
   const to = mode === 'transfer' ? targets : [];
+  // A language copy writes the items' versions in one language: no merge choice, nothing replaced below.
+  const copy = to.length > 0 ? language : undefined;
   const many = to.length > 1;
   const names = listOf(to.map((t) => t.name));
   const checksOf = (t: Env) => {
@@ -173,6 +188,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
   // The field diffs that are open, as `<target id>|<path>`: only the same item on a target, about to be overwritten, has one.
   const [opened, setOpened] = useState<Set<string>>(new Set());
   const diffable = (t: DataTree, env: Env) =>
+    !copy &&
     !!client && checksOf(env)?.checks.get(t.itemPath)?.onTarget === 'same' && t.mergeStrategy !== 'KeepExistingItem';
   const isOpen = (t: DataTree, env: Env) => diffable(t, env) && opened.has(`${env.id}|${t.itemPath}`);
   const toggle = (k: string) =>
@@ -184,7 +200,12 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
 
   return (
     <div className="flex flex-col gap-5">
-      {mode === 'transfer' ? (
+      {copy ? (
+        <PageHeading
+          title={`Ready to copy ${copy.label}`}
+          sub="Nothing has been written yet. Only this language is written: other languages, shared fields and item IDs stay as they are."
+        />
+      ) : mode === 'transfer' ? (
         <PageHeading title="Ready to transfer" sub="Nothing has been written yet. Check the route and items, then start." />
       ) : (
         <PageHeading title="Ready to export" sub="Check the items, then create the package." />
@@ -208,7 +229,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
         )}
       </section>
 
-      {to.length > 0 && replacing > 0 && (
+      {to.length > 0 && !copy && replacing > 0 && (
         <Alert variant="warning" role="note" className="border-warning-200 bg-warning-50 text-warning-700 items-start rounded-xl border px-4 py-3.5">
           <AlertDescription>
             <strong className="font-semibold break-words">
@@ -220,10 +241,13 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
 
       {to.map((t) => {
         const related = checksOf(t)?.related;
+        const p = preflights?.[t.id];
         return (
           <PreflightNotes
             key={t.id}
-            preflight={preflights?.[t.id]}
+            // A copy needs only its own language on the target.
+            preflight={copy && p?.status === 'done' ? { ...p, languages: p.languages?.filter((l) => l.code.toLowerCase() === copy.code.toLowerCase()) } : p}
+            languageCopy={!!copy}
             source={source}
             target={t}
             // What concerns only the source is said once, with the first finished check.
@@ -237,9 +261,28 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
         );
       })}
 
-      {to.length > 0 && backup && <BackupChoice {...backup} />}
+      {copy && (
+        <>
+          <ProbeNote env={source} probe={copy.plan?.probes[source.id]} />
+          {to.map((t) => (
+            <LanguageTarget
+              key={t.id}
+              client={client}
+              source={source}
+              target={t}
+              language={copy}
+              plan={copy.plan?.targets[t.id]}
+              probe={copy.plan?.probes[t.id]}
+              many={many}
+            />
+          ))}
+          <ApiSupport envs={[source, ...to]} plan={copy.plan} />
+        </>
+      )}
 
-      {to.length > 0 && publish && <PublishChoice targets={to} {...publish} />}
+      {to.length > 0 && backup && <BackupChoice {...backup} language={copy?.label} />}
+
+      {to.length > 0 && publish && <PublishChoice targets={to} {...publish} language={copy?.label} />}
 
       {to.filter(needsProdConfirm).map((t) => (
         <ProdConfirm key={t.id} target={t} checked={prodChecked.includes(t.id)} onChange={(v) => onProdChecked(t, v)} />
@@ -267,9 +310,11 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
                 <th scope="col" className={TH}>
                   Includes
                 </th>
-                <th scope="col" className={TH}>
-                  {to.length === 1 ? `If it exists on ${names}` : 'If it exists'}
-                </th>
+                {!copy && (
+                  <th scope="col" className={TH}>
+                    {to.length === 1 ? `If it exists on ${names}` : 'If it exists'}
+                  </th>
+                )}
               </tr>
             </thead>
             <tbody className="[&>tr:last-child>td]:border-b-0">
@@ -306,11 +351,13 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
                           {labelOf(SCOPES, t.scope, true)}
                         </span>
                       </td>
-                      <td className={TD}>
-                        <span className={cn(PILL, t.mergeStrategy === 'OverrideExistingTree' ? 'bg-warning-50 text-warning-600' : 'bg-neutral-bg text-neutral-fg')}>
-                          {labelOf(mergesFor(t.scope), t.mergeStrategy, true)}
-                        </span>
-                      </td>
+                      {!copy && (
+                        <td className={TD}>
+                          <span className={cn(PILL, t.mergeStrategy === 'OverrideExistingTree' ? 'bg-warning-50 text-warning-600' : 'bg-neutral-bg text-neutral-fg')}>
+                            {labelOf(mergesFor(t.scope), t.mergeStrategy, true)}
+                          </span>
+                        </td>
+                      )}
                     </tr>
                     {open.map((env) => (
                       <tr key={env.id}>
@@ -329,7 +376,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
 
       {to.length > 0 && (
         <p className="text-muted-foreground text-[13px] leading-normal">
-          {cancelNote(to[0].name)}
+          {copy ? 'You can cancel at any time: the copy stops before its next item, and what it wrote stays.' : cancelNote(to[0].name)}
         </p>
       )}
     </div>

@@ -1,10 +1,11 @@
-import { listOf } from '@/components/transfer/copy';
+import { copyCounts, listOf } from '@/components/transfer/copy';
 import { ActionBar } from '@/components/transfer/Layout';
 import { ProdConfirm, needsProdConfirm } from '@/components/transfer/ReviewStep';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Spinner } from '@/components/ui/spinner';
 import { Icon } from '@/lib/icon';
+import type { LanguageResult } from '@/lib/language';
 import type { Env } from '@/lib/sdk';
 import { backgroundNote, skippedWarning, type LogType, type StepStatus } from '@/lib/transfer';
 import { cn } from '@/lib/utils';
@@ -12,7 +13,7 @@ import { mdiAlertCircle, mdiCheck, mdiChevronDown } from '@mdi/js';
 import { useEffect, useId, useRef, useState, type ElementType } from 'react';
 
 export type LogLine = { text: string; type: LogType; time: string };
-export type RunKind = 'transfer' | 'export' | 'install' | 'restore';
+export type RunKind = 'transfer' | 'export' | 'install' | 'restore' | 'language';
 /**
  * What the package holds; leave out `itemCount` when it isn't known (a bare .raif has no item list). `processed` and
  * `skipped`: the items Sitecore packaged and skipped, when it skipped some.
@@ -44,6 +45,13 @@ type Props = {
   backups?: RunBackup[];
   /** For a failed run to several targets: the ones that got the content before it stopped, which Try again leaves out. */
   finished?: Env[];
+  /**
+   * The one language a `language` run copies, as `Chinese (zh-CN)`. Also given to a restore after one, and to the language
+   * run itself, so the restore question says it puts back every language.
+   */
+  language?: string;
+  /** A `language` run's outcome on each target, once it ends. */
+  results?: LanguageResult[];
 };
 
 export function formatDuration(ms: number): string {
@@ -67,7 +75,18 @@ type Words = {
   again: string;
 };
 
-const WORDS: Record<RunKind, Words> = {
+const languageWords = (language: string): Words => ({
+  label: 'Copy',
+  noun: 'copy',
+  running: (_s, t) => `Copying ${language} to ${t}`,
+  summary: (s, t) => `${language} from ${s} is now in ${t}.`,
+  done: 'Language copied',
+  failed: 'Copy failed',
+  cancel: 'Cancel copy',
+  again: 'Start another transfer',
+});
+
+const WORDS: Record<Exclude<RunKind, 'language'>, Words> = {
   transfer: {
     label: 'Transfer',
     noun: 'transfer',
@@ -183,6 +202,8 @@ export function RunView({
   onDownload,
   backups = [],
   finished = [],
+  language,
+  results,
 }: Props) {
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -205,7 +226,7 @@ export function RunView({
     copyTimer.current = setTimeout(() => setCopy('idle'), 2000);
   };
 
-  const w = WORDS[kind];
+  const w = kind === 'language' ? languageWords(language ?? 'the language') : WORDS[kind];
   const from = source?.name ?? 'the source';
   const to = targets?.length ? listOf(targets.map((t) => t.name)) : 'the target';
   const percent = Math.min(100, Math.max(0, Math.round(progress)));
@@ -336,6 +357,11 @@ export function RunView({
       <p className="text-neutral-fg text-sm leading-normal break-words">
         {`This writes the backup back into ${asking.target.name}: items in it are replaced, and trees backed up with + Everything below lose anything the transfer added under them. Changes made on ${asking.target.name} since the transfer are overwritten.`}
       </p>
+      {language && (
+        <p className="text-neutral-fg text-sm leading-normal font-medium break-words">
+          This puts back every language of these items as it was before the copy, so any later edits to them, in any language, are lost.
+        </p>
+      )}
       {prod && <ProdConfirm target={asking.target} checked={prodOk} onChange={setProdOk} />}
       <div className="flex flex-wrap gap-2.5">
         <Button
@@ -356,6 +382,16 @@ export function RunView({
     </div>
   );
 
+  // A language run's outcome on each target: "Copied Chinese (zh-CN) to QA: 12 added, 3 updated, 4 skipped."
+  const outcomes = kind === 'language' && !!results?.length && (
+    <ul aria-label="Outcome" className="text-neutral-fg flex max-w-[520px] flex-col gap-1 text-sm leading-normal break-words">
+      {results.map((r) => (
+        <li key={r.target.id}>{`Copied ${language} to ${r.target.name}: ${copyCounts(r)}.`}</li>
+      ))}
+    </ul>
+  );
+  const failedItems = (results ?? []).reduce((n, r) => n + r.failed.length, 0);
+
   if (result === 'success') {
     // Steps that failed without failing the run (publishing): say so, since the result card doesn't show the steps.
     const unfinished = steps.filter((s) => s.status === 'fail').map((s) => s.label);
@@ -374,6 +410,7 @@ export function RunView({
           </span>
           <H className="text-[26px] leading-tight font-semibold break-words">{w.done}</H>
           <p className="text-neutral-fg max-w-[520px] text-[15px] leading-normal break-words">{w.summary(from, to)}</p>
+          {outcomes}
           {unfinished.length > 0 && (
             <p className="text-warning-700 max-w-[520px] text-sm leading-normal font-medium break-words">
               {`${listOf(unfinished)} didn't finish. See the activity log.`}
@@ -461,6 +498,10 @@ export function RunView({
                   <p className="text-neutral-fg text-sm break-words">
                     {`${listOf(finished.map((t) => t.name))} got the content before the transfer stopped, so Try again leaves ${finished.length === 1 ? 'it' : 'them'} out.`}
                   </p>
+                )}
+                {failed && outcomes}
+                {failed && failedItems > 0 && (
+                  <p className="text-neutral-fg text-sm break-words">{`Try again copies only the ${failedItems === 1 ? 'item' : `${failedItems} items`} that failed.`}</p>
                 )}
                 {failed && backupNote('to put it back as it was')}
               </div>

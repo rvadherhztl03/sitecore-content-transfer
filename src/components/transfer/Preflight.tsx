@@ -23,7 +23,7 @@ const PILL = 'inline-block rounded-full px-2.5 py-1 text-xs font-semibold';
 const PATH = 'font-mono text-xs [overflow-wrap:anywhere]';
 const MAX_NAMES = 8;
 
-function Note({ tone, title, children, action }: { tone: keyof typeof NOTE; title: string; children?: ReactNode; action?: ReactNode }) {
+export function Note({ tone, title, children, action }: { tone: keyof typeof NOTE; title: string; children?: ReactNode; action?: ReactNode }) {
   const id = useId();
   return (
     <Alert variant={tone} role="note" aria-labelledby={id} className={cn('items-start rounded-xl border px-4 py-3.5', NOTE[tone])}>
@@ -65,10 +65,12 @@ type LanguagesNoteProps = {
   recheck?(): Promise<void>;
   /** Says what was added, before checking again (which can take this note away). */
   onAdded(message: string): void;
+  /** A one-language copy needs the language there: Start stays off until it's added. */
+  required?: boolean;
 };
 
 /** The languages the source has and the target lacks, with a button that adds them on the target, then checks again. */
-function LanguagesNote({ languages, source, target, client, writeConfirmed, recheck, onAdded }: LanguagesNoteProps) {
+function LanguagesNote({ languages, source, target, client, writeConfirmed, recheck, onAdded, required }: LanguagesNoteProps) {
   const [added, setAdded] = useState<number>();
   const [failed, setFailed] = useState<LanguageFailure[]>([]);
   const many = languages.length > 1;
@@ -99,7 +101,11 @@ function LanguagesNote({ languages, source, target, client, writeConfirmed, rech
       title={`${many ? 'Languages' : 'Language'} ${target.name} doesn't have`}
       action={client && <Action label={label} onClick={add} disabled={added !== undefined || !writeConfirmed} />}
     >
-      <span>{`${source.name} has ${listOf(languages.map((l) => l.label))}. ${target.name} doesn't, so versions of your items in ${many ? 'those languages' : 'that language'} may not show there until you add ${many ? 'them' : 'it'}.`}</span>
+      <span>
+        {required
+          ? `${target.name} doesn't have ${listOf(languages.map((l) => l.label))}, so nothing can be copied in it. Add it first: Start stays off until then.`
+          : `${source.name} has ${listOf(languages.map((l) => l.label))}. ${target.name} doesn't, so versions of your items in ${many ? 'those languages' : 'that language'} may not show there until you add ${many ? 'them' : 'it'}.`}
+      </span>
       {client && !writeConfirmed && <span>{`To add ${many ? 'them' : 'it'}, first tick "I understand this writes to ${target.name}" below.`}</span>}
       {failed.map((f) => (
         <span key={f.label} role="alert" className="break-words">{`Couldn't add ${f.label}: ${f.error.replace(/\.?$/, '.')}`}</span>
@@ -121,6 +127,11 @@ type NotesProps = {
   onAddParents?(): void;
   onRemoveNotFound?(): void;
   onAddRelated?(): void;
+  /**
+   * A one-language copy: the languages note (given only that language) says Start waits for it, and a different item
+   * at a path is skipped rather than added next to it.
+   */
+  languageCopy?: boolean;
 };
 
 /** The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks Start. */
@@ -154,6 +165,7 @@ function Notes({
   onRemoveNotFound,
   onAddRelated,
   onLanguagesAdded,
+  languageCopy,
 }: NotesProps & { onLanguagesAdded(message: string): void }) {
   if (!preflight) return null;
   if (preflight.status === 'checking') {
@@ -330,6 +342,7 @@ function Notes({
           writeConfirmed={writeConfirmed}
           recheck={preflight.recheck}
           onAdded={onLanguagesAdded}
+          required={languageCopy}
         />
       )}
       {languagesFailed && <Note tone="warning" title={`Couldn't compare languages for ${target.name}: ${languagesFailed.replace(/\.?$/, '.')} You can still start.`} />}
@@ -347,7 +360,7 @@ function Notes({
       )}
       {otherHere.length > 0 && (
         <Note tone="warning" title={`A different item already exists on ${target.name}`}>
-          <span>Copying adds a second item with the same name next to it.</span>
+          <span>{languageCopy ? 'The copy skips them: it only writes to the same item.' : 'Copying adds a second item with the same name next to it.'}</span>
           <Paths paths={otherHere.map((c) => c.itemPath)} />
         </Note>
       )}

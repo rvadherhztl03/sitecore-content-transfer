@@ -19,7 +19,8 @@ const PILL = 'inline-flex shrink-0 rounded-full px-2.5 py-1 text-xs font-semibol
 function Entry({ entry }: { entry: HistoryEntry }) {
   const count = entry.itemCount ?? (entry.items.length || undefined);
   const ok = entry.result === 'success';
-  const result = `${entry.kind === 'install' ? 'Install' : 'Transfer'} ${ok ? 'complete' : 'failed'}`;
+  const language = entry.kind === 'language';
+  const result = language ? (ok ? 'Language copied' : 'Copy failed') : `${entry.kind === 'install' ? 'Install' : 'Transfer'} ${ok ? 'complete' : 'failed'}`;
   return (
     <li>
       <details className="group">
@@ -35,6 +36,7 @@ function Entry({ entry }: { entry: HistoryEntry }) {
               <time dateTime={entry.at}>{new Date(entry.at).toLocaleString()}</time>
               {entry.by && ` · by ${entry.by}`}
               {count !== undefined && ` · ${count} ${count === 1 ? 'item' : 'items'}`}
+              {language && ` · ${entry.language} only`}
             </span>
           </span>
           <span className={cn(PILL, ok ? 'bg-success-50 text-success-600' : 'bg-danger-50 text-danger-600')}>{result}</span>
@@ -45,7 +47,10 @@ function Entry({ entry }: { entry: HistoryEntry }) {
             {entry.items.map((t) => (
               <li key={t.itemPath} className="flex flex-col gap-0.5">
                 <span className="font-mono text-xs [overflow-wrap:anywhere]">{t.itemPath}</span>
-                <span className="text-muted-foreground text-xs">{`${labelOf(SCOPES, t.scope, true)} · ${labelOf(mergesFor(t.scope), t.mergeStrategy, true)}`}</span>
+                <span className="text-muted-foreground text-xs">
+                  {/* A language copy has no "If it exists" choice. */}
+                  {language ? labelOf(SCOPES, t.scope, true) : `${labelOf(SCOPES, t.scope, true)} · ${labelOf(mergesFor(t.scope), t.mergeStrategy, true)}`}
+                </span>
               </li>
             ))}
           </ul>

@@ -29,8 +29,9 @@ export function referencesIn(value: string): { ids: string[]; paths: string[] } 
 }
 
 // Lookups go in as literals: the API's ID argument isn't typed as a String, so a String! variable wouldn't fit it.
-export const item = (alias: string, by: 'path' | 'itemId', value: string, body: string) =>
-  `  ${alias}: item(where: { ${by}: ${JSON.stringify(value)}, database: "master" }) { ${body} }`;
+// Without `language`, the item's default language.
+export const item = (alias: string, by: 'path' | 'itemId', value: string, body: string, language?: string) =>
+  `  ${alias}: item(where: { ${by}: ${JSON.stringify(value)}, database: "master"${language ? `, language: ${JSON.stringify(language)}` : ""} }) { ${body} }`;
 const FIELDS = 'itemId fields(excludeStandardFields: true) { nodes { value } } r: field(name: "__Renderings") { value } f: field(name: "__Final Renderings") { value }';
 
 type Found = { itemId: string; path: string; name: string };
@@ -38,11 +39,12 @@ type Found = { itemId: string; path: string; name: string };
 /**
  * Finds the content and media the queued items refer to in their fields and presentation (datasources, images, links)
  * that the list doesn't bring along, and whether the target has each. Reads the source twice (fields, then the items
- * they name) and the target once; only the queued items themselves are scanned, in the default language.
+ * they name) and the target once; only the queued items themselves are scanned, in `language` (the default language
+ * without one). The items they name are looked up by existence, in the default language.
  */
-export async function scanRelated(client: SdkClient, source: Env, target: Env, trees: DataTree[]): Promise<RelatedItem[]> {
+export async function scanRelated(client: SdkClient, source: Env, target: Env, trees: DataTree[], language?: string): Promise<RelatedItem[]> {
   if (!trees.length) return [];
-  const read = (await graphql(client, source, `query RelatedFields {\n${trees.map((t, i) => item(`i${i}`, 'path', t.itemPath, FIELDS)).join('\n')}\n}`, {})) ?? {};
+  const read = (await graphql(client, source, `query RelatedFields {\n${trees.map((t, i) => item(`i${i}`, 'path', t.itemPath, FIELDS, language)).join('\n')}\n}`, {})) ?? {};
 
   // Each reference, with the queued items that use it.
   const refs = new Map<string, { by: 'itemId' | 'path'; value: string; usedBy: Set<string> }>();

@@ -1,6 +1,9 @@
+import { copyCounts, listed, skipReason } from '@/components/transfer/copy';
 import { formatDuration } from '@/components/transfer/RunView';
+import type { TargetPlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import type { Run } from '@/components/transfer/useRun';
+import { LANGUAGE_LIMIT, type LanguageResult, type LanguageRow } from '@/lib/language';
 import { SCOPES, labelOf, mergesFor, nameOf } from '@/lib/queue';
 import type { Env } from '@/lib/sdk';
 import type { DataTree, StepStatus } from '@/lib/transfer';
@@ -14,6 +17,11 @@ export type ReportInput = {
   preflights?: Record<string, Preflight>;
   run?: Run | null;
   at?: Date;
+  /**
+   * A one-language copy: the language (as `Chinese (zh-CN)`), each target's plan by target id and, once a run ended,
+   * each target's outcome.
+   */
+  language?: { label: string; plans?: Record<string, TargetPlan>; results?: LanguageResult[] };
 };
 
 // Markup built with `html` escapes every interpolated value; nested `html` fragments and arrays of them go in as is.
@@ -112,6 +120,31 @@ ${p.unapproved.map((u) => html`<tr><td class="path">${u.itemPath}</td><td>${u.st
 }`;
 }
 
+const PLANNED = { add: 'Add a version', update: 'Update its version' } as const;
+
+// What happened to a planned item on the target; nothing to say before a run ends.
+function outcomeOf(row: LanguageRow, r: LanguageResult) {
+  const failed = r.failed.find((f) => f.itemId === row.itemId || f.path === row.path);
+  if (failed) return html`<span class="fail">Failed: ${failed.error}</span>`;
+  if (listed(r.added, row)) return html`<span class="done">Added</span>`;
+  if (listed(r.updated, row)) return html`<span class="done">Updated</span>`;
+  return row.action === 'skip' ? 'Skipped' : 'Not written';
+}
+
+// One target of a language copy: what Review planned for each item and, after a run, what happened to it.
+function languageSection(label: string, source: Env, target: Env, plan: TargetPlan | undefined, result: LanguageResult | undefined) {
+  const head = html`<h2>${label} on ${target.name}</h2>${result ? html`<p><strong>Outcome:</strong> ${copyCounts(result)}</p>` : ''}`;
+  if (plan?.status === 'failed') return html`${head}<p class="error">Couldn't plan the copy: ${plan.error}</p>`;
+  if (plan?.status !== 'done') return html`${head}<p class="muted">${plan ? 'Still planning.' : 'Not planned.'}</p>`;
+  return html`${head}
+${plan.truncated ? html`<p class="warning">Only the first ${LANGUAGE_LIMIT.toLocaleString('en-US')} items were planned.</p>` : ''}
+<table><thead><tr><th>Item</th><th>Plan</th>${result ? html`<th>Outcome</th>` : ''}</tr></thead><tbody>
+${plan.rows.map(
+  (r) =>
+    html`<tr><td class="path">${r.path}</td><td>${r.action === 'skip' ? `Skip: ${skipReason(r.reason, label, source.name, target.name)}` : PLANNED[r.action]}</td>${result ? html`<td>${outcomeOf(r, result)}</td>` : ''}</tr>\n`,
+)}</tbody></table>`;
+}
+
 function runSection(run: Run) {
   const result = run.result === 'success' ? 'Complete' : run.result === 'fail' ? 'Failed' : 'In progress';
   return html`<h2>Run</h2>
@@ -123,8 +156,8 @@ ${run.logs.length ? html`<ol class="log">${run.logs.map((l) => html`<li class="$
 }
 
 /** A self-contained HTML report of the route, the list, each target's pre-flight check and, once started, the run. */
-export function buildReport({ mode, source, targets, trees, preflights, run, at = new Date() }: ReportInput): string {
-  const title = mode === 'transfer' ? 'Transfer report' : 'Export report';
+export function buildReport({ mode, source, targets, trees, preflights, run, at = new Date(), language }: ReportInput): string {
+  const title = mode === 'transfer' ? (language ? 'Language copy report' : 'Transfer report') : 'Export report';
   const route = mode === 'transfer' ? `${source.name} → ${targets.map((t) => t.name).join(', ')}` : source.name;
   return html`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -133,9 +166,11 @@ export function buildReport({ mode, source, targets, trees, preflights, run, at 
 <h1>${title}</h1>
 <p class="muted">Generated ${at.toLocaleString()}</p>
 <p><strong>Route:</strong> ${route}</p>
+${language ? html`<p><strong>Language:</strong> ${language.label} only. Other languages, shared fields and item IDs aren't written.</p>` : ''}
 <h2>Items (${trees.length})</h2>
-<table><thead><tr><th>Path</th><th>Includes</th><th>If it exists</th></tr></thead><tbody>
-${trees.map((t) => html`<tr><td class="path">${t.itemPath}</td><td>${labelOf(SCOPES, t.scope, true)}</td><td>${labelOf(mergesFor(t.scope), t.mergeStrategy, true)}</td></tr>\n`)}</tbody></table>
+<table><thead><tr><th>Path</th><th>Includes</th>${language ? '' : html`<th>If it exists</th>`}</tr></thead><tbody>
+${trees.map((t) => html`<tr><td class="path">${t.itemPath}</td><td>${labelOf(SCOPES, t.scope, true)}</td>${language ? '' : html`<td>${labelOf(mergesFor(t.scope), t.mergeStrategy, true)}</td>`}</tr>\n`)}</tbody></table>
+${language ? targets.map((t) => languageSection(language.label, source, t, language.plans?.[t.id], language.results?.find((r) => r.target.id === t.id))) : ''}
 ${preflights ? targets.map((t) => preflightSection(preflights[t.id], source, t, trees, !!run)) : ''}
 ${run ? runSection(run) : ''}
 </body></html>

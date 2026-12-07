@@ -101,6 +101,11 @@ describe('PreflightNotes', () => {
     expect(within(note).getByText(HOME)).toBeInTheDocument();
   });
 
+  it('in a language copy, says a different item on the target is skipped', () => {
+    render(<PreflightNotes preflight={done(ok(HOME, { onTarget: 'other' }))} source={DEV} target={QA} languageCopy />);
+    expect(screen.getByRole('note', { name: 'A different item already exists on Acme · QA' })).toHaveTextContent('The copy skips them: it only writes to the same item.');
+  });
+
   it('names what replacing everything below deletes, up to 8 per item', () => {
     const names = Array.from({ length: 10 }, (_, i) => `Page ${i + 1}`);
     notes(done(ok(HOME, { deleted: ['Old promo', 'Test page'] }), ok(NEWS, { deleted: names })));
