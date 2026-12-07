@@ -213,3 +213,101 @@ async function plan(client: SdkClient, target: Env, items: SourceItem[], languag
 export async function planTarget(client: SdkClient, target: Env, items: SourceItem[], language: string): Promise<LanguageRow[]> {
   return (await plan(client, target, items, language)).map((p) => p.row);
 }
+
+/** One field of an item's version: `shared` and `blob` (an Attachment field) from its definition; `standard` when its value is the standard value. */
+export type FieldInfo = { name: string; value: string; shared: boolean; blob: boolean; standard: boolean };
+export type FieldWrite = { name: string; value: string } | { name: string; reset: true };
+
+// Fields Sitecore maintains itself (lower case: field names ignore case).
+const NEVER_WRITE = new Set(['__revision', '__updated', '__updated by', '__created', '__created by', '__lock']);
+
+/**
+ * What a copy writes: every field but the shared ones, the blobs and those Sitecore maintains. A field holding its
+ * standard value is reset, so it keeps inheriting on the target.
+ */
+export function fieldsToWrite(fields: FieldInfo[]): FieldWrite[] {
+  return fields
+    .filter((f) => !f.shared && !f.blob && !NEVER_WRITE.has(f.name.toLowerCase()))
+    .map((f): FieldWrite => (f.standard ? { name: f.name, reset: true } : { name: f.name, value: f.value }));
+}
+
+// Items per field read: each brings every field's value.
+const FIELD_BATCH = 20;
+// An item field's standard-value flag, when the API offers one (e.g. containsStandardValue).
+const STANDARD_FLAG = /^(contains|is|has)standardvalue$/i;
+// Every field of the item, standard ones too, with `flag` when asked.
+const fieldsOf = (flag?: string) => `fields(excludeStandardFields: false) { nodes { name value${flag ? ` ${flag}` : ''} } }`;
+// A template's base templates, its standard values item, and the field definitions in its sections (Shared is a checkbox;
+// Attachment is the blob type).
+const TEMPLATE =
+  'itemId b: field(name: "__Base template") { value } sv: field(name: "__Standard values") { value } ' +
+  'children(first: 100) { nodes { children(first: 1000) { nodes { name shared: field(name: "Shared") { value } type: field(name: "Type") { value } } } } }';
+
+type Def = { shared: boolean; blob: boolean };
+type FieldNode = { name: string; value?: string | null } & Record<string, unknown>;
+
+/**
+ * Each template's field definitions by lower-case name, its own and then its base templates' (the nearest wins), and with
+ * `language`, its standard values in that language. Reads each template once, a level of base templates at a time.
+ */
+async function templatesOf(client: SdkClient, env: Env, ids: string[], language?: string) {
+  const own = new Map<string, { defs: Map<string, Def>; base: string[]; sv?: string }>();
+  const wanted = [...new Set(ids.map(guid))];
+  let next = wanted;
+  while (next.length) {
+    const got = await readAll(client, env, 'LanguageTemplates', next, BATCH, (id, j) => item(`t${j}`, 'itemId', id, TEMPLATE), (d, j) => d[`t${j}`]);
+    next.forEach((id, i) => {
+      const t = got[i];
+      const defs = new Map<string, Def>();
+      for (const s of t?.children?.nodes ?? [])
+        for (const f of s.children?.nodes ?? []) defs.set(f.name.toLowerCase(), { shared: f.shared?.value === '1', blob: /^attachment$/i.test(f.type?.value ?? '') });
+      const base = ((t?.b?.value as string | undefined) ?? '').split('|').map((b) => b.trim()).filter(Boolean).map(guid);
+      own.set(id, { defs, base, sv: t?.sv?.value || undefined });
+    });
+    next = [...new Set([...own.values()].flatMap((t) => t.base))].filter((id) => !own.has(id));
+  }
+  const all = (id: string, seen: Set<string>): Map<string, Def> => {
+    seen.add(id);
+    const defs = new Map(own.get(id)?.defs);
+    for (const b of own.get(id)?.base ?? []) if (!seen.has(b)) for (const [k, v] of all(b, seen)) if (!defs.has(k)) defs.set(k, v);
+    return defs;
+  };
+  const withSv = language ? wanted.filter((id) => own.get(id)?.sv) : [];
+  const svs = await readAll(client, env, 'LanguageStandardValues', withSv, FIELD_BATCH, (id, j) => at(`s${j}`, 'itemId', guid(own.get(id)!.sv!), language!, fieldsOf()), (d, j) =>
+    new Map(((d[`s${j}`]?.fields?.nodes ?? []) as FieldNode[]).map((f) => [f.name.toLowerCase(), f.value ?? ''])),
+  );
+  return new Map(wanted.map((id) => [id, { defs: all(id, new Set()), standard: svs[withSv.indexOf(id)] }]));
+}
+
+/**
+ * Each item's fields in its latest version in `language`, keyed by the IDs given; an item without a version there (or
+ * not found) is left out. `standard` comes from the API's standard-value flag when `api` (probed here when not given)
+ * found one, else from comparing with the item's template's standard values item in the language.
+ */
+export async function readLanguage(client: SdkClient, env: Env, itemIds: string[], language: string, api?: LanguageApi): Promise<Map<string, FieldInfo[]>> {
+  const flag = (api ?? (await probeLanguageApi(client, env))).itemFieldFields.find((f) => STANDARD_FLAG.test(f));
+  const body = `version template { templateId } ${fieldsOf(flag)}`;
+  const read = await readAll(client, env, 'LanguageFields', itemIds, FIELD_BATCH, (id, j) => at(`f${j}`, 'itemId', guid(id), language, body), (d, j) =>
+    d[`f${j}`] as { version?: number | null; template?: { templateId?: string } | null; fields?: { nodes?: FieldNode[] } } | null,
+  );
+  const ids = read.flatMap((r) => (r?.version && r.template?.templateId ? [r.template.templateId] : []));
+  const templates = await templatesOf(client, env, ids, flag ? undefined : language);
+  const out = new Map<string, FieldInfo[]>();
+  itemIds.forEach((id, i) => {
+    const r = read[i];
+    if (!r?.version) return;
+    const t = templates.get(guid(r.template?.templateId ?? ''));
+    out.set(
+      id,
+      (r.fields?.nodes ?? []).map((f) => {
+        const def = t?.defs.get(f.name.toLowerCase());
+        const value = f.value ?? '';
+        const standard = flag ? f[flag] === true : t?.standard?.get(f.name.toLowerCase()) === value;
+        // ponytail: a field with no definition found counts as shared, so it's never written; matched by name, so two
+        // fields of the same name on one template share the nearest definition.
+        return { name: f.name, value, shared: def?.shared ?? true, blob: def?.blob ?? false, standard };
+      }),
+    );
+  });
+  return out;
+}
