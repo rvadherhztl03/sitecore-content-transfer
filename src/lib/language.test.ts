@@ -1,22 +1,24 @@
 // @vitest-environment node
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import {
   LANGUAGE_LIMIT,
   fieldsToWrite,
+  languageSteps,
   missingSupport,
   planTarget,
   probeLanguageApi,
   readLanguage,
+  runLanguageCopy,
   sourceItems,
   type FieldInfo,
   type FieldWrite,
   type LanguageApi,
+  type LanguageResult,
   type LanguageRow,
   type SourceItem,
 } from '@/lib/language';
-import { sameId } from '@/lib/preflight';
-import type { DataTree } from '@/lib/transfer';
+import { TIMING, type DataTree, type LogType, type RunCallbacks, type StepStatus } from '@/lib/transfer';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
 
 const UAT = { id: 'u', name: 'UAT', contextId: 'ctx-uat' };
@@ -432,5 +434,338 @@ describe('readLanguage', () => {
     const fields = await readLanguage(client, UAT, ['home'], ZH);
     expect(flags(fields.get('home'))).toContain('Text standard');
     expect((calls[0] as any).params.body.query).toMatch(/^query ProbeLanguageApi/);
+  });
+});
+
+describe('languageSteps', () => {
+  it('backs up first, reads the source once, then writes (and publishes) each target', () => {
+    const QA = { id: 'q', name: 'QA', contextId: 'ctx-qa' };
+    expect(languageSteps(UAT, [QA, PROD], 'Chinese (zh-CN)', true, [PROD])).toEqual({
+      labels: [
+        'Back up PROD',
+        'Read Chinese (zh-CN) from UAT',
+        'Write Chinese (zh-CN) to QA',
+        'Publish Chinese (zh-CN) to Experience Edge on QA',
+        'Write Chinese (zh-CN) to PROD',
+        'Publish Chinese (zh-CN) to Experience Edge on PROD',
+      ],
+      writeAt: [2, 4],
+    });
+    expect(languageSteps(UAT, [QA, PROD], ZH, false, [])).toEqual({ labels: [`Read ${ZH} from UAT`, `Write ${ZH} to QA`, `Write ${ZH} to PROD`], writeAt: [1, 2] });
+  });
+});
+
+describe('runLanguageCopy', () => {
+  const QA = { id: 'q', name: 'QA', contextId: 'ctx-qa' };
+  const AGENT = 'xmc.agent.contentUpdateContent';
+  const LABEL = 'Chinese (zh-CN)';
+  const TEMPLATES: Fake[] = [
+    { id: 'tpl-page', path: '/sitecore/templates/Page', base: ['tpl-std'], defs: { Title: {}, Text: {}, Brand: { shared: true }, Blob: { type: 'Attachment' } } },
+    { id: 'tpl-std', path: '/sitecore/templates/Standard', defs: { '__Display name': {}, __Revision: {}, __Renderings: { shared: true } } },
+  ];
+  const page = (id: string, path: string, langs: Record<string, Version>): Fake => ({ id, path: `${R}${path}`, template: 'tpl-page', langs });
+  const en = (Title: string, version = 1): Version => ({ version, fields: { Title, Brand: 'Acme' } });
+  const zh = (Title: string, version = 1): Version => ({ version, fields: { Title } });
+  const HOME_ZH: Version = { version: 2, fields: { Title: '首页', Text: 'Default', Brand: 'Acme', Blob: 'bytes', '__Display name': '首页', __Revision: 'r1', __Renderings: '<r/>' }, std: ['Text'] };
+  // Home gets a Chinese version on PROD, About an update; Footer is another item there, News has no Chinese on UAT and
+  // Team isn't on PROD.
+  const uat = (): Fake[] => [
+    ...TEMPLATES,
+    page('home', '/Home', { en: en('Home'), [ZH]: HOME_ZH }),
+    page('about', '/Home/About', { en: en('About'), [ZH]: zh('关于') }),
+    page('news', '/Home/News', { en: en('News') }),
+    page('team', '/Home/About/Team', { [ZH]: zh('团队') }),
+    page('footer', '/Footer', { [ZH]: zh('页脚') }),
+  ];
+  const prod = (): Fake[] => [
+    page('home', '/Home', { en: en('Home on PROD', 4) }),
+    page('about', '/Home/About', { en: en('About on PROD'), [ZH]: zh('旧', 3) }),
+    page('news', '/Home/News', { en: en('News'), [ZH]: zh('新闻') }),
+    page('another-footer', '/Footer', { [ZH]: zh('页脚') }),
+  ];
+  const TREES = [row(`${R}/Home`, 'ItemAndDescendants'), row(`${R}/Footer`, 'SingleItem')];
+
+  type Write = { ctx: string; op: string; itemId: string; language: string; version?: number; fields: FieldWrite[] };
+  const FIELD = /\{ name: ("(?:[^"\\]|\\.)*"), (?:value: ("(?:[^"\\]|\\.)*")|reset: true) \}/g;
+
+  // Applies the copy's mutations to `world`, after `fail` (when it answers) and records each in `writes`.
+  const writeReply = (world: World, writes: Write[], fail?: (w: Write) => FakeReply | undefined) => (p: any): FakeReply | null => {
+    const q: string = p.body.query;
+    const op = q.match(/^mutation (LanguageWrite|LanguageAddVersion)/)?.[1];
+    if (!op) return null;
+    const w: Write = {
+      ctx: p.query.sitecoreContextId,
+      op,
+      itemId: JSON.parse(q.match(/itemId: ("[^"]*")/)![1]),
+      language: JSON.parse(q.match(/language: ("[^"]*")/)![1]),
+      version: Number(q.match(/version: (\d+)/)?.[1]) || undefined,
+      fields: [...q.matchAll(FIELD)].map(([, name, value]) => (value ? { name: JSON.parse(name), value: JSON.parse(value) } : { name: JSON.parse(name), reset: true as const })),
+    };
+    writes.push(w);
+    const failed = fail?.(w);
+    if (failed) return failed;
+    const langs = (find(world[w.ctx], 'itemId', w.itemId)!.langs ??= {});
+    if (op === 'LanguageAddVersion') {
+      langs[w.language] = { version: (langs[w.language]?.version ?? 0) + 1, fields: {} };
+      return { data: { data: { addItemVersion: { __typename: 'AddItemVersionPayload' } } } };
+    }
+    const v = langs[w.language];
+    if (!v || (w.version && w.version !== v.version)) return { data: { errors: [{ message: 'No such version.' }] } };
+    for (const f of w.fields) {
+      v.std = (v.std ?? []).filter((n) => n !== f.name);
+      if ('value' in f) (v.fields ??= {})[f.name] = f.value;
+      else {
+        delete v.fields?.[f.name];
+        v.std.push(f.name);
+      }
+    }
+    return { data: { data: { updateItem: { item: { itemId: w.itemId } } } } };
+  };
+  const publishReply = (p: any): FakeReply | null => {
+    const q: string = p.body.query;
+    if (q.startsWith('mutation {') && q.includes('publishItem')) return { data: { data: { publishItem: { operationId: 'op-1' } } } };
+    if (q.includes('publishingStatus')) return { data: { data: { publishingStatus: { state: 'COMPLETED', isDone: true, isFailed: false, processed: 1 } } } };
+    return null;
+  };
+
+  function setup(o: { schema?: Schema; fail?: (w: Write) => FakeReply | undefined; handlers?: Record<string, (p: any) => FakeReply> } = {}) {
+    const world: World = { 'ctx-uat': uat(), 'ctx-prod': prod(), 'ctx-qa': prod() };
+    const writes: Write[] = [];
+    const agent: any[] = [];
+    const other = (p: any) => probeReply(o.schema ?? SCHEMA)(p) ?? writeReply(world, writes, o.fail)(p) ?? publishReply(p);
+    const { client, calls } = fakeClient({
+      [GQL]: languageWorld(world, { other }),
+      [AGENT]: (p) => {
+        agent.push(p);
+        const langs = (find(world[p.query.sitecoreContextId], 'itemId', p.path.itemId)!.langs ??= {});
+        langs[p.body.language] = { version: 1, fields: { ...p.body.fields } };
+        return { data: { itemId: p.path.itemId, name: 'x', path: 'x', updatedFields: p.body.fields } };
+      },
+      ...o.handlers,
+    });
+    const logs: [string, LogType][] = [];
+    const steps: [number, StepStatus][] = [];
+    const progress: number[] = [];
+    const cb: RunCallbacks = { onLog: (m, t) => logs.push([m, t]), onProgress: (n) => progress.push(n), onStepChange: (i, s) => steps.push([i, s]) };
+    return { client, calls, world, writes, agent, logs, steps, progress, cb };
+  }
+  const copy = (s: ReturnType<typeof setup>, opts: Partial<Parameters<typeof runLanguageCopy>[1]> = {}, signal?: AbortSignal) =>
+    runLanguageCopy(s.client, { source: UAT, targets: [{ env: PROD }], trees: TREES, language: ZH, languageLabel: LABEL, ...opts }, s.cb, signal);
+  const brief = (writes: Write[]) => writes.map((w) => `${w.ctx.slice(4)} ${w.op === 'LanguageAddVersion' ? 'add' : 'write'} ${normId(w.itemId)}${w.version ? ` v${w.version}` : ''}`).sort();
+  const HOME_WRITES: FieldWrite[] = [
+    { name: 'Title', value: '首页' },
+    { name: 'Text', reset: true },
+    { name: '__Display name', value: '首页' },
+  ];
+
+  beforeEach(() => {
+    Object.assign(TIMING, { pollMs: 0, publishTimeoutMs: 50, retryMs: [0, 0], edgeTimeoutMs: 50, statusTimeoutMs: 50 });
+  });
+
+  it('adds a version where the target has none, updates the latest one elsewhere, and skips the rest', async () => {
+    const s = setup();
+    const { ok, results } = await copy(s);
+    expect(ok).toBe(true);
+    expect(brief(s.writes)).toEqual(['prod add home', 'prod write about v3', 'prod write home']);
+    expect(s.writes.find((w) => w.op === 'LanguageWrite' && normId(w.itemId) === 'home')!.fields).toEqual(HOME_WRITES);
+    expect(s.writes.find((w) => normId(w.itemId) === 'about')!.fields).toEqual([{ name: 'Title', value: '关于' }]);
+    expect(results).toEqual<LanguageResult[]>([
+      {
+        target: PROD,
+        added: [`${R}/Home`],
+        updated: [`${R}/Home/About`],
+        skipped: [
+          { itemId: 'footer', path: `${R}/Footer`, action: 'skip', reason: 'otherItem' },
+          { itemId: 'news', path: `${R}/Home/News`, action: 'skip', reason: 'noSourceVersion' },
+          { itemId: 'team', path: `${R}/Home/About/Team`, action: 'skip', reason: 'notOnTarget' },
+        ],
+        failed: [],
+      },
+    ]);
+    expect(s.logs.at(-1)).toEqual([`Copied ${LABEL} to PROD: 1 added, 1 updated, 3 skipped.`, 'success']);
+    expect(s.steps).toEqual([
+      [0, 'running'],
+      [0, 'done'],
+      [1, 'running'],
+      [1, 'done'],
+    ]);
+    expect(s.progress.at(-1)).toBe(100);
+    expect(s.progress).toEqual([...s.progress].sort((a, b) => a - b));
+  });
+
+  it('never names another language, and leaves the target\'s other languages as they were', async () => {
+    const s = setup();
+    await copy(s);
+    const named = (s.calls as any[]).flatMap((c) => [...JSON.stringify(c.params).matchAll(/language: \\"([^"\\]+)\\"/g)].map((m) => m[1]));
+    expect(named.length).toBeGreaterThan(5);
+    expect(new Set(named)).toEqual(new Set([ZH]));
+    expect(s.world['ctx-prod'].map((i) => i.langs?.en)).toEqual(prod().map((i) => i.langs?.en));
+    expect(s.world['ctx-prod'][0].langs![ZH]).toEqual({ version: 1, fields: { Title: '首页', '__Display name': '首页' }, std: ['Text'] });
+  });
+
+  it('adds a version through the Agent API when there is no add-version mutation, then resets the standard fields', async () => {
+    const s = setup({ schema: { ...SCHEMA, add: undefined } });
+    expect((await copy(s)).ok).toBe(true);
+    expect(s.agent).toHaveLength(1);
+    expect(s.agent[0]).toEqual({
+      path: { itemId: 'home----' },
+      body: { language: ZH, createNewVersion: true, fields: { Title: '首页', '__Display name': '首页' } },
+      query: { sitecoreContextId: 'ctx-prod' },
+    });
+    expect(brief(s.writes)).toEqual(['prod write about v3', 'prod write home']);
+    expect(s.writes.find((w) => normId(w.itemId) === 'home')!.fields).toEqual([{ name: 'Text', reset: true }]);
+  });
+
+  it('never tries adding a version again, but writes fields again after a brief failure', async () => {
+    let busy = 0;
+    const s = setup({
+      fail: (w) => (w.op === 'LanguageAddVersion' || (normId(w.itemId) === 'about' && busy++ === 0) ? { status: 503 } : undefined),
+    });
+    const { ok, results } = await copy(s);
+    expect(ok).toBe(false);
+    expect(brief(s.writes)).toEqual(['prod add home', 'prod write about v3', 'prod write about v3']);
+    expect(results[0]).toMatchObject({ added: [], updated: [`${R}/Home/About`], failed: [{ itemId: 'home', path: `${R}/Home`, error: 'HTTP 503' }] });
+    expect(s.logs).toContainEqual(['PROD answered HTTP 503. Trying again in 0 s.', 'warning']);
+    expect(s.logs).toContainEqual([`Couldn't write ${LABEL} to ${R}/Home on PROD: HTTP 503`, 'error']);
+    expect(s.steps).toContainEqual([1, 'fail']);
+    expect(s.logs.slice(-2)).toEqual([
+      [`Copied ${LABEL} to PROD: 0 added, 1 updated, 3 skipped.`, 'warning'],
+      [`1 item not written to PROD: ${R}/Home. Try again writes only those.`, 'error'],
+    ]);
+  });
+
+  it('reads the source once for every target, and a failure on one target leaves the other whole', async () => {
+    const s = setup({ fail: (w) => (w.ctx === 'ctx-prod' && normId(w.itemId) === 'about' ? { data: { errors: [{ message: 'Locked.' }] } } : undefined) });
+    const { ok, results } = await copy(s, { targets: [{ env: QA }, { env: PROD }] });
+    expect(ok).toBe(false);
+    const reads = (s.calls as any[]).filter((c) => c.params.body?.query?.startsWith('query LanguageFields'));
+    expect(reads.map((c) => c.params.query.sitecoreContextId)).toEqual(['ctx-uat']);
+    expect(results.map((r) => [r.target.name, r.added, r.updated, r.failed])).toEqual([
+      ['QA', [`${R}/Home`], [`${R}/Home/About`], []],
+      ['PROD', [`${R}/Home`], [], [{ itemId: 'about', path: `${R}/Home/About`, error: 'Locked.' }]],
+    ]);
+    expect(s.steps).toContainEqual([1, 'done']);
+    expect(s.steps).toContainEqual([2, 'fail']);
+    expect(s.logs.slice(-3).map(([m]) => m)).toEqual([
+      `Copied ${LABEL} to QA: 1 added, 1 updated, 3 skipped.`,
+      `Copied ${LABEL} to PROD: 1 added, 0 updated, 3 skipped.`,
+      `1 item not written to PROD: ${R}/Home/About. Try again writes only those.`,
+    ]);
+  });
+
+  it('with only, writes just those items', async () => {
+    const s = setup();
+    const { ok, results } = await copy(s, { targets: [{ env: PROD, only: ['{ABOUT}'] }] });
+    expect(ok).toBe(true);
+    expect(brief(s.writes)).toEqual(['prod write about v3']);
+    expect(results[0]).toMatchObject({ added: [], updated: [`${R}/Home/About`], skipped: [] });
+    const reads = (s.calls as any[]).filter((c) => c.params.body?.query?.startsWith('query LanguageFields'));
+    expect(reads[0].params.body.query).not.toContain('home');
+  });
+
+  it('fails a target its authoring API can\'t copy to, with every item it would write', async () => {
+    const s = setup({ schema: { ...SCHEMA, add: undefined, update: ['itemId', 'language', 'fields'] } });
+    const { ok, results } = await copy(s, { targets: [{ env: PROD }] });
+    expect(ok).toBe(false);
+    expect(s.writes).toEqual([]);
+    const error = "PROD's authoring API can't add a version in a language.";
+    expect(results[0].failed.map((f) => [f.path, f.error])).toEqual(
+      [`${R}/Home`, `${R}/Footer`, `${R}/Home/About`, `${R}/Home/About/Team`].map((p) => [p, error]),
+    );
+    expect(s.logs).toContainEqual([`Couldn't write ${LABEL} to PROD: ${error}`, 'error']);
+  });
+
+  it('stops before writing when the source can\'t be read in a language', async () => {
+    const s = setup({ schema: { ...SCHEMA, where: ['itemId', 'path', 'database'] } });
+    expect(await copy(s)).toEqual({ ok: false, results: [] });
+    expect(s.writes).toEqual([]);
+    expect(s.logs.at(-1)).toEqual(["UAT's authoring API can't read an item in a given language, so nothing was copied.", 'error']);
+  });
+
+  it('cancelled midway, starts no more writes and says what was written', async () => {
+    // Twenty items to update under a parent with no Chinese version; the first write cancels the run.
+    const kids = () => Array.from({ length: 20 }, (_, i) => page(`i${i}`, `/Many/I${i}`, { [ZH]: zh(`${i}`) }));
+    const world: World = { 'ctx-uat': [...TEMPLATES, page('many', '/Many', {}), ...kids()], 'ctx-prod': [page('many', '/Many', {}), ...kids()] };
+    const s = setup();
+    const controller = new AbortController();
+    const writer = writeReply(world, s.writes, () => (controller.abort(), undefined));
+    const { client } = fakeClient({ [GQL]: languageWorld(world, { other: (p) => probeReply(SCHEMA)(p) ?? writer(p) }) });
+    const { ok, results } = await runLanguageCopy(
+      client,
+      { source: UAT, targets: [{ env: PROD }], trees: [row(`${R}/Many`, 'ItemAndChildren')], language: ZH },
+      s.cb,
+      controller.signal,
+    );
+    expect(ok).toBe(false);
+    expect(s.writes).toHaveLength(1);
+    expect(results[0].updated).toEqual([`${R}/Many/I0`]);
+    expect(s.logs).toContainEqual([`Updated ${ZH} on ${R}/Many/I0.`, 'info']);
+    expect(s.steps).toContainEqual([1, 'fail']);
+    // The rest are listed as not written, for Try again.
+    expect(results[0].failed.map((f) => f.itemId)).toEqual(Array.from({ length: 19 }, (_, i) => `i${i + 1}`));
+    expect(results[0].failed[0].error).toBe('Cancelled before it was written.');
+    expect(s.logs.slice(-3)).toEqual([
+      ['Cancelled.', 'warning'],
+      [`Copied ${ZH} to PROD: 0 added, 1 updated, 1 skipped.`, 'warning'],
+      [`19 items not written to PROD: ${[1, 2, 3, 4, 5].map((i) => `${R}/Many/I${i}`).join(', ')} and 14 more. Try again writes only those.`, 'error'],
+    ]);
+  });
+
+  it('publishes only what it wrote, in the language only', async () => {
+    const s = setup({ handlers: { 'xmc.sites.listLanguages': () => ({ data: [{ name: 'en' }, { name: ZH }] }) } });
+    expect((await copy(s, { publish: true })).ok).toBe(true);
+    const publishes = (s.calls as any[]).filter((c) => c.params.body?.query?.includes('publishItem'));
+    expect(publishes).toHaveLength(1);
+    const q: string = publishes[0].params.body.query;
+    expect(q).toContain(`rootItemPaths: ${JSON.stringify([`${R}/Home`, `${R}/Home/About`])}`);
+    expect(q).toContain('languages: ["zh-CN"]');
+    expect(q).toContain('publishSubItems: false');
+    expect(s.calls.some((c) => c.key === 'xmc.sites.listLanguages')).toBe(false);
+    expect(s.steps).toContainEqual([2, 'done']);
+  });
+
+  it('publishes nothing on a target that got nothing', async () => {
+    const s = setup();
+    expect((await copy(s, { publish: true, targets: [{ env: PROD, only: ['news'] }] })).ok).toBe(true);
+    expect((s.calls as any[]).some((c) => c.params.body?.query?.includes('publishItem'))).toBe(false);
+    expect(s.logs).toContainEqual(['Nothing was written to PROD, so there is nothing to publish.', 'info']);
+    expect(s.steps).toContainEqual([2, 'done']);
+  });
+
+  describe('backup first', () => {
+    const CT = 'xmc.contentTransfer.';
+    const backupHandlers = (state: string) => ({
+      [CT + 'createContentTransfer']: () => ({}),
+      [CT + 'getContentTransferStatus']: () => ({ data: { State: state, ChunkSetsMetadata: [{ ChunkSetId: 'b1', ChunkCount: 1 }] } }),
+      [CT + 'getChunk']: () => ({ data: new Blob(['chunk']), headers: { 'content-disposition': 'attachment; IsMedia=false' } }),
+      [CT + 'deleteContentTransfer']: () => ({}),
+    });
+    const BACKUP: DataTree[] = [{ itemPath: `${R}/Home/About`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }];
+
+    it('backs up each target before anything is written, and hands over the zip', async () => {
+      const s = setup({ handlers: backupHandlers('Completed') });
+      const zips: [Blob, string][] = [];
+      s.cb.onBackup = (zip, env) => zips.push([zip, env.name]);
+      expect((await copy(s, { targets: [{ env: PROD, backup: BACKUP }] })).ok).toBe(true);
+      const keys = s.calls.map((c) => c.key);
+      expect(keys.indexOf(CT + 'deleteContentTransfer')).toBeLessThan(s.calls.findIndex((c: any) => c.params.body?.query?.startsWith('mutation')));
+      expect((s.calls.find((c) => c.key === CT + 'createContentTransfer') as any).params.body.configuration.dataTrees).toEqual(BACKUP);
+      expect(zips.map(([, name]) => name)).toEqual(['PROD']);
+      expect(s.logs).toContainEqual(['Backed up PROD.', 'success']);
+      expect(s.steps.slice(0, 2)).toEqual([
+        [0, 'running'],
+        [0, 'done'],
+      ]);
+    });
+
+    it('stops before anything is written when a backup fails', async () => {
+      const s = setup({ handlers: backupHandlers('Failed') });
+      expect(await copy(s, { targets: [{ env: PROD, backup: BACKUP }] })).toEqual({ ok: false, results: [] });
+      expect(s.writes).toEqual([]);
+      expect(s.logs.at(-1)).toEqual([
+        'Backup of PROD failed: The source environment reported the transfer as Failed. Nothing was written to PROD; to copy without a backup, untick it on Review.',
+        'error',
+      ]);
+    });
   });
 });

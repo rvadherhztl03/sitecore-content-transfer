@@ -140,7 +140,7 @@ const isTransient = (e: unknown): e is SdkError =>
 const busy = (env: Env, e: SdkError) => (e.status ? `${env.name} answered HTTP ${e.status}.` : `${env.name} didn't answer in time.`);
 
 // Runs `fn`, and again after each wait in TIMING.retryMs while it fails briefly. Only for calls that are safe to repeat.
-async function retrying<T>(env: Env, cb: RunCallbacks, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+export async function retrying<T>(env: Env, cb: RunCallbacks, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();
@@ -323,7 +323,7 @@ type Imports = { accepted: Env[]; unverified?: Env };
 // returns `failed`, and cleans up `envs` as they stand at the end (the body may add to them; never a target that
 // accepted an import). A target still importing
 // (`imports.unverified`) may finish anyway, so a failure or cancel also warns about it.
-async function runSteps<T>(
+export async function runSteps<T>(
   client: SdkClient,
   envs: Env[],
   transferId: string,
@@ -514,12 +514,13 @@ async function checkEdge(client: SdkClient, env: Env, paths: string[], languages
 }
 
 /**
- * The publish step: publishes `trees` from master to Experience Edge on `env`, in every language it has, and waits.
- * "+ Everything below" rows go with their subitems; the rest (with + Children expanded, on `env` when `expand`) one by one.
- * Related items aren't published. A failure is logged and marks the step failed but doesn't fail the run: the import stands.
- * Once published, it checks that each row's own item is on Experience Edge (checkEdge). Progress is `end` once it's over.
+ * The publish step: publishes `trees` from master to Experience Edge on `env`, in `languages` (by default every language
+ * it has), and waits. "+ Everything below" rows go with their subitems; the rest (with + Children expanded, on `env` when
+ * `expand`) one by one. Related items aren't published. A failure is logged and marks the step failed but doesn't fail
+ * the run: the import stands. Once published, it checks that each row's own item is on Experience Edge (checkEdge).
+ * Progress is `end` once it's over.
  */
-async function publishStep(
+export async function publishStep(
   client: SdkClient,
   env: Env,
   trees: DataTree[],
@@ -528,10 +529,11 @@ async function publishStep(
   expand: boolean,
   end: number,
   signal?: AbortSignal,
+  languages?: string[],
 ) {
   try {
     const list = expand ? await expandTrees(client, env, trees, cb, signal) : trees;
-    const languages = await languagesOf(client, env);
+    const langs = languages ?? (await languagesOf(client, env));
     const groups: [boolean, string[]][] = [
       [true, list.filter((t) => t.scope === 'ItemAndDescendants').map((t) => t.itemPath)],
       [false, list.filter((t) => t.scope !== 'ItemAndDescendants').map((t) => t.itemPath)],
@@ -539,12 +541,12 @@ async function publishStep(
     for (const [subItems, paths] of groups) {
       if (!paths.length) continue;
       signal?.throwIfAborted();
-      const id: string | undefined = (await graphql(client, env, publishMutation(paths, subItems, languages), {}))?.publishItem?.operationId;
+      const id: string | undefined = (await graphql(client, env, publishMutation(paths, subItems, langs), {}))?.publishItem?.operationId;
       if (!id) throw new Error(`${env.name} didn't start the publish.`);
       await waitForPublish(client, env, id, cb, signal);
     }
     cb.onLog('Published to Experience Edge.', 'success');
-    await checkEdge(client, env, trees.map((t) => t.itemPath), languages, cb, signal);
+    await checkEdge(client, env, trees.map((t) => t.itemPath), langs, cb, signal);
     cb.onStepChange(step, 'done');
   } catch (e) {
     if (signal?.aborted) throw e;
@@ -610,7 +612,7 @@ export function backupTreesFor(trees: DataTree[], checks?: Map<string, ItemCheck
 
 // Exports `trees` from the target under a job of its own, which is always cleaned up: it is never imported anywhere.
 // Returns null when the target has none of them. `pct` maps the backup's own 0–100 onto the progress bar.
-async function backUp(
+export async function backUp(
   client: SdkClient,
   target: Env,
   trees: DataTree[],

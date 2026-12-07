@@ -2,8 +2,8 @@ import { childrenOf } from '@/lib/compare';
 import { inParallel } from '@/lib/parallel';
 import { sameId } from '@/lib/preflight';
 import { item } from '@/lib/related';
-import { graphql, type Env, type SdkClient } from '@/lib/sdk';
-import type { DataTree } from '@/lib/transfer';
+import { call, graphql, type Env, type SdkClient } from '@/lib/sdk';
+import { backUp, publishStep, retrying, runSteps, type DataTree, type RunCallbacks } from '@/lib/transfer';
 
 /**
  * What an environment's authoring GraphQL offers for copying one language, read from its schema (introspection, read-only):
@@ -310,4 +310,196 @@ export async function readLanguage(client: SdkClient, env: Env, itemIds: string[
     );
   });
   return out;
+}
+
+/** Run step labels and, per target, the index of its "Write" step. */
+export function languageSteps(source: Env, targets: Env[], language: string, publish: boolean, backups: Env[]): { labels: string[]; writeAt: number[] } {
+  return {
+    labels: [
+      ...backups.map((b) => `Back up ${b.name}`),
+      `Read ${language} from ${source.name}`,
+      ...targets.flatMap((t) => [`Write ${language} to ${t.name}`, ...(publish ? [`Publish ${language} to Experience Edge on ${t.name}`] : [])]),
+    ],
+    writeAt: targets.map((_, k) => backups.length + 1 + k * (publish ? 2 : 1)),
+  };
+}
+
+export type LanguageResult = { target: Env; added: string[]; updated: string[]; skipped: LanguageRow[]; failed: { itemId: string; path: string; error: string }[] };
+
+const AGENT_UPDATE = 'xmc.agent.contentUpdateContent';
+// The share of the progress bar the backups take, when there are any (as in a transfer), and the source read's share of the rest.
+const BACKUP_SHARE = 20;
+const READ_SHARE = 0.1;
+const num = (n: number) => n.toLocaleString('en-US');
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const span = (a: number, b: number) => (p: number) => Math.round(a + ((b - a) * p) / 100);
+
+// Values go in as GraphQL literals, as publishItem's do (transfer.ts), so no input type names are needed.
+const fieldList = (writes: FieldWrite[]) =>
+  `[${writes.map((w) => `{ name: ${JSON.stringify(w.name)}, ${'reset' in w ? 'reset: true' : `value: ${JSON.stringify(w.value)}`} }`).join(', ')}]`;
+
+// Without `version`, updateItem writes the latest version in the language.
+function updateMutation(api: LanguageApi, itemId: string, language: string, version: number | undefined, writes: FieldWrite[]) {
+  const has = (input: string) => api.updateInputs.includes(input);
+  const input = [
+    `itemId: ${JSON.stringify(guid(itemId))}`,
+    `language: ${JSON.stringify(language)}`,
+    ...(version && has('version') ? [`version: ${version}`] : []),
+    ...(has('database') ? ['database: "master"'] : []),
+    `fields: ${fieldList(writes)}`,
+  ];
+  return `mutation LanguageWrite {\n  updateItem(input: { ${input.join(', ')} }) { item { itemId } }\n}`;
+}
+
+// The payload's own fields aren't probed, so it asks for __typename only.
+function addMutation({ name, inputs }: { name: string; inputs: string[] }, row: LanguageRow, language: string) {
+  const input = [
+    inputs.includes('itemId') ? `itemId: ${JSON.stringify(guid(row.itemId))}` : `path: ${JSON.stringify(row.path)}`,
+    `language: ${JSON.stringify(language)}`,
+    ...(inputs.includes('database') ? ['database: "master"'] : []),
+  ];
+  return `mutation LanguageAddVersion {\n  ${name}(input: { ${input.join(', ')} }) { __typename }\n}`;
+}
+
+/**
+ * Writes one planned item: for `update`, its fields into the target's latest version in the language; for `add`, a new
+ * version first, then its fields. Field writes are retried on brief failures; adding a version never is, since a repeat
+ * could add a second one.
+ */
+async function writeItem(client: SdkClient, env: Env, api: LanguageApi, { row, version }: Planned, writes: FieldWrite[], language: string, cb: RunCallbacks, signal?: AbortSignal) {
+  const update = async (list: FieldWrite[], v?: number) => {
+    if (list.length) await retrying(env, cb, signal, () => graphql(client, env, updateMutation(api, row.itemId, language, v, list), {}));
+  };
+  if (row.action === 'update') return update(writes, version);
+  if (api.addVersion) {
+    await graphql(client, env, addMutation(api.addVersion, row, language), {});
+    return update(writes);
+  }
+  // The Agent API adds the version and writes its values in one call, but can't reset a field: the resets follow.
+  // ponytail: unverified live; it takes the item ID without braces and the fields by name.
+  const values = Object.fromEntries(writes.flatMap((w) => ('value' in w ? [[w.name, w.value]] : [])));
+  await call(client, env, 'mutate', AGENT_UPDATE, { path: { itemId: guid(row.itemId).slice(1, -1) }, body: { language, createNewVersion: true, fields: values } });
+  return update(writes.filter((w) => 'reset' in w));
+}
+
+/**
+ * Copies one language from `source` to each target: every backup first (so nothing is written anywhere if one fails),
+ * then one read of the source for all targets, then each target in turn: its plan, its writes PARALLEL at a time, and
+ * with `publish`, a publish of what it wrote, in the language only. A failed item, or a target that can't be written,
+ * doesn't stop the others; `ok` is false if any failed. `only` (item IDs, for Try again) limits a target's writes to those
+ * items. Cancel stops new writes. Each target's outcome is logged last.
+ */
+export async function runLanguageCopy(
+  client: SdkClient,
+  opts: { source: Env; targets: { env: Env; backup?: DataTree[]; only?: string[] }[]; trees: DataTree[]; language: string; languageLabel?: string; publish?: boolean },
+  cb: RunCallbacks,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; results: LanguageResult[] }> {
+  const { source, targets, trees, language, publish = false } = opts;
+  const label = opts.languageLabel ?? language;
+  const backups = targets.filter((t) => t.backup?.length);
+  const { writeAt } = languageSteps(source, targets.map((t) => t.env), label, publish, backups.map((t) => t.env));
+  const from = backups.length ? BACKUP_SHARE : 0;
+  const read = from + (100 - from) * READ_SHARE;
+  const share = (100 - read) / targets.length;
+  const results: LanguageResult[] = [];
+  let finished = false;
+
+  // No content transfer job here (the backups clean up their own), so nothing for runSteps to clean up.
+  const ok = await runSteps(client, [], '', cb, signal, false, async ({ begin, done }) => {
+    for (const [i, { env, backup }] of backups.entries()) {
+      const pct = span((from * i) / backups.length, (from * (i + 1)) / backups.length);
+      begin(i, `Backing up ${env.name}.`);
+      const zip = await backUp(client, env, backup!, cb, pct, signal).catch((e) => {
+        if (signal?.aborted) throw e;
+        throw new Error(`Backup of ${env.name} failed: ${message(e).replace(/\.?$/, '.')} Nothing was written to ${env.name}; to copy without a backup, untick it on Review.`);
+      });
+      if (zip) {
+        cb.onBackup?.(zip, env);
+        cb.onLog(`Backed up ${env.name}.`, 'success');
+      } else cb.onLog(`Nothing on ${env.name} to back up.`, 'info');
+      done(pct(100));
+    }
+
+    begin(backups.length, `Reading ${label} from ${source.name}.`);
+    const api = await probeLanguageApi(client, source);
+    if (!api.itemLanguageArg || !api.itemVersionField) throw new Error(`${source.name}'s authoring API can't read an item in a given language, so nothing was copied.`);
+    const { items, truncated } = await sourceItems(client, source, trees, language, signal);
+    if (truncated) cb.onLog(`The list holds more than ${num(LANGUAGE_LIMIT)} items on ${source.name}; only the first ${num(LANGUAGE_LIMIT)} are copied.`, 'warning');
+    const mine = (only?: string[]) => (only ? items.filter((i) => only.some((id) => sameId(id, i.itemId))) : items);
+    // Only what some target may write: every item with a version, unless each target names its own (Try again).
+    const wanted = [...new Set(targets.flatMap((t) => mine(t.only)).filter((i) => i.hasVersion).map((i) => i.itemId))];
+    const fields = await readLanguage(client, source, wanted, language, api);
+    done(read);
+
+    for (const [k, { env, only }] of targets.entries()) {
+      const whole = span(read + share * k, read + share * (k + 1));
+      const pct = (p: number) => whole(publish ? p * 0.95 : p);
+      const result: LanguageResult = { target: env, added: [], updated: [], skipped: [], failed: [] };
+      results.push(result);
+      begin(writeAt[k], `Writing ${label} to ${env.name}.`);
+      try {
+        const target = await probeLanguageApi(client, env);
+        const gaps = missingSupport(target);
+        if (gaps.length) throw new Error(`${env.name}'s authoring API can't ${gaps.join(', or ')}.`);
+        const planned = await plan(client, env, mine(only), language);
+        result.skipped = planned.filter((p) => p.row.action === 'skip').map((p) => p.row);
+        const todo = planned.filter((p) => p.row.action !== 'skip');
+        let n = 0;
+        await inParallel(todo, async (p) => {
+          const { row } = p;
+          try {
+            const got = fields.get(row.itemId);
+            if (!got) throw new Error(`it couldn't be read on ${source.name}.`);
+            await writeItem(client, env, target, p, fieldsToWrite(got), language, cb, signal);
+            (row.action === 'add' ? result.added : result.updated).push(row.path);
+            cb.onLog(row.action === 'add' ? `Added ${label} to ${row.path}.` : `Updated ${label} on ${row.path}.`, 'info');
+          } catch (e) {
+            if (signal?.aborted) throw e;
+            result.failed.push({ itemId: row.itemId, path: row.path, error: message(e) });
+            cb.onLog(`Couldn't write ${label} to ${row.path} on ${env.name}: ${message(e)}`, 'error');
+          }
+          cb.onProgress(pct((100 * ++n) / todo.length));
+        }, signal);
+      } catch (e) {
+        // Cancelled, or the target couldn't be planned or written at all: every item it hasn't settled fails with it, so
+        // Try again writes those.
+        const settled = new Set([...result.added, ...result.updated, ...result.failed.map((f) => f.path), ...result.skipped.map((s) => s.path)]);
+        const error = signal?.aborted ? 'Cancelled before it was written.' : message(e);
+        result.failed.push(...mine(only).filter((i) => i.hasVersion && !settled.has(i.path)).map((i) => ({ itemId: i.itemId, path: i.path, error })));
+        if (signal?.aborted) throw e;
+        cb.onLog(`Couldn't write ${label} to ${env.name}: ${message(e)}`, 'error');
+      }
+      cb.onStepChange(writeAt[k], result.failed.length ? 'fail' : 'done');
+      cb.onProgress(pct(100));
+
+      if (publish) {
+        const written = [...result.added, ...result.updated];
+        begin(writeAt[k] + 1, `Publishing ${label} to Experience Edge on ${env.name}.`);
+        if (written.length) {
+          // ponytail: one publish of every written item; split it if Sitecore refuses a very long list.
+          const rows = written.map((itemPath): DataTree => ({ itemPath, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }));
+          await publishStep(client, env, rows, cb, writeAt[k] + 1, false, whole(100), signal, [language]);
+        } else {
+          cb.onLog(`Nothing was written to ${env.name}, so there is nothing to publish.`, 'info');
+          done(whole(100));
+        }
+      }
+    }
+    finished = true;
+    return results.every((r) => !r.failed.length);
+  });
+
+  for (const r of results) {
+    cb.onLog(
+      `Copied ${label} to ${r.target.name}: ${num(r.added.length)} added, ${num(r.updated.length)} updated, ${num(r.skipped.length)} skipped.`,
+      finished && !r.failed.length ? 'success' : 'warning',
+    );
+    if (!r.failed.length) continue;
+    const paths = r.failed.map((f) => f.path);
+    const more = paths.length > 5 ? ` and ${num(paths.length - 5)} more` : '';
+    const noun = paths.length === 1 ? 'item' : 'items';
+    cb.onLog(`${num(paths.length)} ${noun} not written to ${r.target.name}: ${paths.slice(0, 5).join(', ')}${more}. Try again writes only those.`, 'error');
+  }
+  return { ok, results };
 }
