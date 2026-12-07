@@ -68,10 +68,12 @@ It reuses `runSteps`, the backup, `publishStep`, `inParallel`, the pre-flight, h
 - [ ] **Step 4: Run** the same tests. Expected: PASS. Then run `npx vitest run --dir src` and `npx tsc --noEmit`.
 - [ ] **Step 5: Commit** `feat: choose one language to copy, and probe the authoring API for it`.
 
-**Checkpoint (stop here):** add a temporary Review line in one-language mode that shows `probeLanguageApi` for each environment, as JSON in a `<details>`. Ask the owner to open Transfer → One language → Review on UAT and PROD in XM Cloud and send a screenshot of it. Then:
-- **Answers found:** set the mutation and field names used in Tasks 2–4 to what the probe returned. Note them in `language.ts` and the README.
-- **The probe can't confirm a way to read an item in a language or to add a version:** stop and go back to the owner (spec: "If 2 or 3 can't be done, stop and come back").
-- **No add-version mutation:** writes fall back to the Agent API (`xmc.agent.contentUpdateContent` with `language` and `createNewVersion`).
+**No checkpoint: the owner asked for every task in one go (2026-12-07).** Instead, the probe runs at Review time and the engine follows what it finds:
+- **Reading in a language:** `item(where: { itemId, language })`. An item has no version in the language when `version` is 0 or null.
+- **Adding a version:** use the add-version mutation if the probe finds one (matched by `/add\w*version/i`), passing the input names it reports. Otherwise use the Agent API (`xmc.agent.contentUpdateContent` with `language` and `createNewVersion: true`), which adds the version and writes the fields in one call.
+- **Standard values:** use the item-field flag if the probe finds one (e.g. `containsStandardValue`). Otherwise compare with the template's `__Standard Values` item.
+- **Gating:** `missingSupport` drives Review. Start stays disabled with the gap named, so nothing is written on an environment that can't do it.
+- **Review details:** a collapsed "Authoring API support" `<details>` in Review shows the probe result, for diagnosis.
 
 ---
 
