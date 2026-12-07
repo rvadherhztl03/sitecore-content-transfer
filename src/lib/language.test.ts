@@ -1,11 +1,25 @@
 // @vitest-environment node
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it } from 'vitest';
-import { missingSupport, probeLanguageApi, type LanguageApi } from '@/lib/language';
+import {
+  LANGUAGE_LIMIT,
+  missingSupport,
+  planTarget,
+  probeLanguageApi,
+  sourceItems,
+  type LanguageApi,
+  type LanguageRow,
+  type SourceItem,
+} from '@/lib/language';
+import { sameId } from '@/lib/preflight';
+import type { DataTree } from '@/lib/transfer';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
 
 const UAT = { id: 'u', name: 'UAT', contextId: 'ctx-uat' };
+const PROD = { id: 'p', name: 'PROD', contextId: 'ctx-prod' };
 const GQL = 'xmc.authoring.graphql';
+const ZH = 'zh-CN';
+const R = '/sitecore/content/Acme';
 
 // What the authoring schema offers, as the probe's introspection sees it.
 type Schema = { where: string[]; update: string[]; add?: { name: string; inputs: string[]; arg?: string }; item: string[]; itemField: string[] };
@@ -131,5 +145,167 @@ describe('missingSupport', () => {
     expect(missingSupport({ ...FULL, itemVersionField: false })).toEqual(['tell whether an item has a version in a language']);
     expect(missingSupport({ ...FULL, updateInputs: ['itemId', 'fields'] })).toEqual(['write fields in a given language']);
     expect(missingSupport({ ...FULL, addVersion: null, updateInputs: ['itemId', 'language', 'fields'] })).toEqual(['add a version in a language']);
+  });
+});
+
+/** One language version of a fake item: its number, field values, and the fields holding their standard value. */
+type Version = { version: number; fields?: Record<string, string>; std?: string[] };
+/**
+ * An item in one environment, with its latest version in each language it has one in. A template item also has its base
+ * templates, its standard values item and its field definitions (`shared`, `type`).
+ */
+type Fake = {
+  id: string;
+  path: string;
+  template?: string;
+  langs?: Record<string, Version>;
+  base?: string[];
+  sv?: string;
+  defs?: Record<string, { shared?: boolean; type?: string }>;
+};
+type World = Record<string, Fake[]>;
+
+const parentOf = (path: string) => path.slice(0, path.lastIndexOf('/')).toLowerCase();
+const normId = (id: string) => id.replace(/[{}-]/g, '').toLowerCase();
+// Each environment's items by path and by ID, and its children by parent path (indexed once per list).
+const indexes = new WeakMap<Fake[], { byKey: Map<string, Fake>; kids: Map<string, Fake[]> }>();
+const indexOf = (items: Fake[]) => {
+  if (!indexes.has(items)) {
+    const byKey = new Map<string, Fake>();
+    const kids = new Map<string, Fake[]>();
+    for (const i of items) {
+      byKey.set(`path ${i.path.toLowerCase()}`, i).set(`itemId ${normId(i.id)}`, i);
+      kids.set(parentOf(i.path), [...(kids.get(parentOf(i.path)) ?? []), i]);
+    }
+    indexes.set(items, { byKey, kids });
+  }
+  return indexes.get(items)!;
+};
+const find = (items: Fake[], by: string, value: string) => indexOf(items).byKey.get(by === 'path' ? `path ${value.toLowerCase()}` : `itemId ${normId(value)}`);
+
+/**
+ * Answers the language copy's reads from per-environment item lists (keyed by context ID), by alias: `r…` an item by path,
+ * `c…` its children (the compare walk), `p…` whether a path holds an item, `v…` an item's version in the language (0, or
+ * null with `noVersion: null`, when it has none). Anything else is left to `other`.
+ */
+function languageWorld(world: World, opts: { noVersion?: 0 | null; other?: (p: any) => FakeReply | null } = {}) {
+  return (p: any): FakeReply => {
+    const q: string = p.body.query;
+    const answer = opts.other?.(p);
+    if (answer) return answer;
+    const items = world[p.query.sitecoreContextId] ?? [];
+    const data: Record<string, unknown> = {};
+    for (const [, alias, by, literal, lang] of q.matchAll(/(\w+): item\(where: \{ (path|itemId): ("[^"]*")(?:, language: ("[^"]*"))?, database: "master" \}\)/g)) {
+      const it = find(items, by, JSON.parse(literal));
+      const language: string | undefined = lang && JSON.parse(lang);
+      const version = it && language ? (it.langs?.[language]?.version ?? 0) : 0;
+      data[alias] = !it
+        ? null
+        : alias.startsWith('c')
+          ? { children: { nodes: (indexOf(items).kids.get(it.path.toLowerCase()) ?? []).map((k) => ({ itemId: k.id, name: k.path.split('/').pop(), path: k.path })) } }
+          : alias.startsWith('v')
+            ? version || opts.noVersion !== null
+              ? { itemId: it.id, version }
+              : null
+            : { itemId: it.id, path: it.path };
+    }
+    return { data: { data } };
+  };
+}
+
+const versions = (...langs: string[]) => Object.fromEntries(langs.map((l) => [l, { version: 1 }]));
+const SOURCE: Fake[] = [
+  { id: 'home', path: `${R}/Home`, langs: versions('en', ZH) },
+  { id: 'about', path: `${R}/Home/About`, langs: versions('en', ZH) },
+  { id: 'team', path: `${R}/Home/About/Team`, langs: versions('en', ZH) },
+  { id: 'news', path: `${R}/Home/News`, langs: versions('en') },
+  { id: 'footer', path: `${R}/Footer`, langs: versions('en', ZH) },
+];
+const row = (itemPath: string, scope: DataTree['scope']): DataTree => ({ itemPath, scope, mergeStrategy: 'OverrideExistingItem' });
+const brief = (items: SourceItem[]) => items.map((i) => `${i.path.slice(R.length)}${i.hasVersion ? '' : ' (none)'}`);
+
+describe('sourceItems', () => {
+  const walk = async (trees: DataTree[], source = SOURCE, opts = {}) => {
+    const { client, calls } = fakeClient({ [GQL]: languageWorld({ 'ctx-uat': source }, opts) });
+    return { ...(await sourceItems(client, UAT, trees, ZH)), calls };
+  };
+
+  it('gives each row by its scope, and says which items have a version in the language', async () => {
+    expect(brief((await walk([row(`${R}/Home`, 'SingleItem')])).items)).toEqual(['/Home']);
+    expect(brief((await walk([row(`${R}/Home`, 'ItemAndChildren')])).items)).toEqual(['/Home', '/Home/About', '/Home/News (none)']);
+    const { items, truncated } = await walk([row(`${R}/Home`, 'ItemAndDescendants'), row(`${R}/Footer`, 'SingleItem')]);
+    expect(brief(items)).toEqual(['/Home', '/Footer', '/Home/About', '/Home/News (none)', '/Home/About/Team']);
+    expect(items[0]).toEqual({ itemId: 'home', path: `${R}/Home`, hasVersion: true });
+    expect(truncated).toBe(false);
+  });
+
+  it('counts version 0 or no answer as no version', async () => {
+    for (const noVersion of [0, null] as const) {
+      expect(brief((await walk([row(`${R}/Home`, 'ItemAndChildren')], SOURCE, { noVersion })).items)).toEqual(['/Home', '/Home/About', '/Home/News (none)']);
+    }
+  });
+
+  it('gives each item once, and still walks below an item another row brought first', async () => {
+    const { items } = await walk([row(`${R}/Home/About`, 'SingleItem'), row(`${R}/Home`, 'ItemAndDescendants'), row(`${R}/Home`, 'ItemAndChildren')]);
+    expect(brief(items)).toEqual(['/Home/About', '/Home', '/Home/News (none)', '/Home/About/Team']);
+  });
+
+  it('leaves out a row the source does not have', async () => {
+    expect(brief((await walk([row(`${R}/Gone`, 'ItemAndDescendants'), row(`${R}/Footer`, 'SingleItem')])).items)).toEqual(['/Footer']);
+  });
+
+  it(`stops at ${LANGUAGE_LIMIT} items`, async () => {
+    const many: Fake[] = [{ id: 'root', path: R, langs: versions(ZH) }];
+    for (let i = 0; i < LANGUAGE_LIMIT; i++) many.push({ id: `i${i}`, path: `${R}/I${i}`, langs: versions(ZH) });
+    const { items, truncated } = await walk([row(R, 'ItemAndDescendants')], many);
+    expect(items).toHaveLength(LANGUAGE_LIMIT);
+    expect(truncated).toBe(true);
+    expect(await walk([row(R, 'ItemAndDescendants')], many.slice(0, -1))).toMatchObject({ truncated: false });
+  });
+
+  it('reads master, and only the version check in the language', async () => {
+    const { calls } = await walk([row(`${R}/Home`, 'ItemAndDescendants')]);
+    for (const c of calls as any[]) {
+      expect(c.params.query.sitecoreContextId).toBe('ctx-uat');
+      expect(c.params.body.query).toContain('database: "master"');
+    }
+    const inLanguage = (calls as any[]).filter((c) => c.params.body.query.includes('language:'));
+    expect(inLanguage).toHaveLength(1);
+    expect([...inLanguage[0].params.body.query.matchAll(/language: "([^"]+)"/g)].map((m) => m[1])).toEqual([ZH, ZH, ZH, ZH]);
+  });
+});
+
+describe('planTarget', () => {
+  const ITEMS: SourceItem[] = [
+    { itemId: 'home', path: `${R}/Home`, hasVersion: true },
+    { itemId: 'about', path: `${R}/Home/About`, hasVersion: true },
+    { itemId: 'team', path: `${R}/Home/About/Team`, hasVersion: true },
+    { itemId: 'news', path: `${R}/Home/News`, hasVersion: false },
+    { itemId: 'footer', path: `${R}/Footer`, hasVersion: true },
+  ];
+  const TARGET: Fake[] = [
+    { id: '{HOME}', path: `${R}/Home`, langs: versions('en') },
+    { id: 'about', path: `${R}/Home/About`, langs: versions('en', ZH) },
+    { id: 'news', path: `${R}/Home/News`, langs: versions('en', ZH) },
+    { id: 'another-footer', path: `${R}/Footer`, langs: versions('en', ZH) },
+  ];
+
+  it('adds, updates or skips each item, matched by ID', async () => {
+    const { client, calls } = fakeClient({ [GQL]: languageWorld({ 'ctx-prod': TARGET }) });
+    expect(await planTarget(client, PROD, ITEMS, ZH)).toEqual<LanguageRow[]>([
+      { itemId: 'home', path: `${R}/Home`, action: 'add' },
+      { itemId: 'about', path: `${R}/Home/About`, action: 'update' },
+      { itemId: 'team', path: `${R}/Home/About/Team`, action: 'skip', reason: 'notOnTarget' },
+      { itemId: 'news', path: `${R}/Home/News`, action: 'skip', reason: 'noSourceVersion' },
+      { itemId: 'footer', path: `${R}/Footer`, action: 'skip', reason: 'otherItem' },
+    ]);
+    // Only the target is read, and never for an item the source has no version of.
+    expect(calls.every((c: any) => c.params.query.sitecoreContextId === 'ctx-prod')).toBe(true);
+    expect((calls as any[]).map((c) => c.params.body.query).join('\n')).not.toContain('/Home/News"');
+  });
+
+  it('adds a version when the target answers no item for the language', async () => {
+    const { client } = fakeClient({ [GQL]: languageWorld({ 'ctx-prod': TARGET }, { noVersion: null }) });
+    expect((await planTarget(client, PROD, ITEMS.slice(0, 1), ZH))[0].action).toBe('add');
   });
 });

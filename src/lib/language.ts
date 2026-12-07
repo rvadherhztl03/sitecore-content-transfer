@@ -1,4 +1,9 @@
+import { childrenOf } from '@/lib/compare';
+import { inParallel } from '@/lib/parallel';
+import { sameId } from '@/lib/preflight';
+import { item } from '@/lib/related';
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
+import type { DataTree } from '@/lib/transfer';
 
 /**
  * What an environment's authoring GraphQL offers for copying one language, read from its schema (introspection, read-only):
@@ -79,4 +84,132 @@ export function missingSupport(api: LanguageApi): string[] {
     // a version too. Unverified live: if the Agent API refuses, the item fails and the log says why.
     !api.addVersion && !update('version') && 'add a version in a language',
   ].filter((gap): gap is string => !!gap);
+}
+
+/** The most items one run copies; `truncated` says when there were more. */
+export const LANGUAGE_LIMIT = 5000;
+// Items per lookup query, PARALLEL queries at a time.
+const BATCH = 100;
+
+const key = (path: string) => path.replace(/\/+$/, '').toLowerCase();
+/** An ID in the braced, dashed form lookups take (as related.ts sends them). */
+const guid = (id: string) => {
+  const n = id.replace(/[{}-]/g, '').toLowerCase();
+  return `{${n.slice(0, 8)}-${n.slice(8, 12)}-${n.slice(12, 16)}-${n.slice(16, 20)}-${n.slice(20)}}`;
+};
+// item() from related.ts in a language: the item's latest version in it, with `version` 0 (or no item) when it has none.
+const at = (alias: string, by: 'path' | 'itemId', value: string, language: string, body: string) =>
+  `  ${alias}: item(where: { ${by}: ${JSON.stringify(value)}, language: ${JSON.stringify(language)}, database: "master" }) { ${body} }`;
+
+/**
+ * Reads `list` in aliased queries of `size` entries each, PARALLEL at a time. `ask(x, j)` is entry j's lines of its
+ * query; `answer(data, j)` reads entry j's result from that query's data. Returns the answers in list order.
+ */
+async function readAll<T, R>(
+  client: SdkClient,
+  env: Env,
+  name: string,
+  list: T[],
+  size: number,
+  ask: (x: T, j: number) => string,
+  answer: (data: any, j: number) => R, // eslint-disable-line @typescript-eslint/no-explicit-any
+  signal?: AbortSignal,
+): Promise<R[]> {
+  const out: R[] = [];
+  const batches = Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
+  await inParallel(batches, async (batch, b) => {
+    const data = (await graphql(client, env, `query ${name} {\n${batch.map(ask).join('\n')}\n}`, {})) ?? {};
+    batch.forEach((_, j) => (out[b * size + j] = answer(data, j)));
+  }, signal);
+  return out;
+}
+
+export type SourceItem = { itemId: string; path: string; hasVersion: boolean };
+
+/**
+ * The items the rows bring on the source (each by its scope, walked a level at a time as Compare does), once each, and
+ * whether each has a version in `language`. Stops at LANGUAGE_LIMIT items (`truncated`). A row the source lacks gives
+ * nothing (the pre-flight check names it).
+ */
+export async function sourceItems(
+  client: SdkClient,
+  source: Env,
+  trees: DataTree[],
+  language: string,
+  signal?: AbortSignal,
+): Promise<{ items: SourceItem[]; truncated: boolean }> {
+  const roots = await readAll(client, source, 'LanguageRoots', trees, BATCH, (t, j) => item(`r${j}`, 'path', t.itemPath, 'itemId path'), (d, j) => d[`r${j}`], signal);
+  const found = new Map<string, { itemId: string; path: string }>();
+  let truncated = false;
+  const keep = (n: { itemId: string; path: string }) => {
+    if (found.has(key(n.path))) return;
+    if (found.size >= LANGUAGE_LIMIT) truncated = true;
+    else found.set(key(n.path), { itemId: n.itemId, path: n.path });
+  };
+  // The parents whose children come next; a `deep` one's children are walked in turn. Each parent once each way, so an
+  // item another row brought first is still walked below.
+  const walked = new Set<string>();
+  const walk = (path: string, deep: boolean, into: { path: string; deep: boolean }[]) => {
+    const k = `${deep} ${key(path)}`;
+    if (walked.has(k)) return;
+    walked.add(k);
+    into.push({ path, deep });
+  };
+  let level: { path: string; deep: boolean }[] = [];
+  trees.forEach((t, i) => {
+    if (!roots[i]) return;
+    keep(roots[i]);
+    if (t.scope !== 'SingleItem') walk(roots[i].path, t.scope === 'ItemAndDescendants', level);
+  });
+  while (level.length && !truncated) {
+    const kids = await childrenOf(client, source, level.map((l) => l.path), signal);
+    const next: typeof level = [];
+    level.forEach((l, i) =>
+      kids[i].forEach((c) => {
+        keep(c);
+        if (l.deep) walk(c.path, true, next);
+      }),
+    );
+    level = next;
+  }
+  const list = [...found.values()];
+  const has = await readAll(client, source, 'LanguageVersions', list, BATCH, (it, j) => at(`v${j}`, 'itemId', guid(it.itemId), language, 'version'), (d, j) => !!d[`v${j}`]?.version, signal);
+  return { items: list.map((it, i) => ({ ...it, hasVersion: has[i] })), truncated };
+}
+
+export type LanguageRow = { itemId: string; path: string; action: 'add' | 'update' | 'skip'; reason?: 'noSourceVersion' | 'notOnTarget' | 'otherItem' };
+
+// A row, and for an update the number of the target's latest version in the language.
+type Planned = { row: LanguageRow; version?: number };
+
+async function plan(client: SdkClient, target: Env, items: SourceItem[], language: string): Promise<Planned[]> {
+  const asked = items.filter((i) => i.hasVersion);
+  // By path, as the pre-flight check matches: what's there, and its version in the language.
+  const there = await readAll(
+    client,
+    target,
+    'LanguageTarget',
+    asked,
+    BATCH,
+    (it, j) => `${item(`p${j}`, 'path', it.path, 'itemId')}\n${at(`v${j}`, 'path', it.path, language, 'version')}`,
+    (d, j) => ({ id: d[`p${j}`]?.itemId as string | undefined, version: d[`v${j}`]?.version as number | null | undefined }),
+  );
+  let n = 0;
+  return items.map((it): Planned => {
+    const row = { itemId: it.itemId, path: it.path };
+    if (!it.hasVersion) return { row: { ...row, action: 'skip', reason: 'noSourceVersion' } };
+    const t = there[n++];
+    if (!t.id) return { row: { ...row, action: 'skip', reason: 'notOnTarget' } };
+    if (!sameId(t.id, it.itemId)) return { row: { ...row, action: 'skip', reason: 'otherItem' } };
+    return t.version ? { row: { ...row, action: 'update' }, version: t.version } : { row: { ...row, action: 'add' } };
+  });
+}
+
+/**
+ * What `target` gets for each source item, matched by ID at the item's path: `add` a version in `language` where the
+ * same item has none, `update` its latest one where it has, or `skip` (no version on the source, nothing at the path,
+ * or a different item there). Reads the target only.
+ */
+export async function planTarget(client: SdkClient, target: Env, items: SourceItem[], language: string): Promise<LanguageRow[]> {
+  return (await plan(client, target, items, language)).map((p) => p.row);
 }

@@ -28,7 +28,7 @@ export const COMPARE_LIMIT = 2000;
 // Parents per children query.
 const BATCH = 100;
 
-type Node = { itemId: string; name: string; path: string; r?: { value?: string } | null; u?: { value?: string } | null };
+export type Node = { itemId: string; name: string; path: string; r?: { value?: string } | null; u?: { value?: string } | null };
 
 const ITEM = 'itemId name path r: field(name: "__Revision") { value } u: field(name: "__Updated") { value }';
 const item = (alias: string, path: string, body: string) => `  ${alias}: item(where: { path: ${JSON.stringify(path)}, database: "master" }) { ${body} }`;
@@ -40,7 +40,7 @@ async function rootOf(client: SdkClient, env: Env, path: string): Promise<Node |
 }
 
 // The children of each parent, in order, `BATCH` parents per query and PARALLEL queries at a time.
-async function childrenOf(client: SdkClient, env: Env, parents: string[], signal?: AbortSignal): Promise<Node[][]> {
+export async function childrenOf(client: SdkClient, env: Env, parents: string[], signal?: AbortSignal): Promise<Node[][]> {
   const batches = Array.from({ length: Math.ceil(parents.length / BATCH) }, (_, i) => parents.slice(i * BATCH, (i + 1) * BATCH));
   const out: Node[][][] = [];
   await inParallel(batches, async (batch, i) => {
