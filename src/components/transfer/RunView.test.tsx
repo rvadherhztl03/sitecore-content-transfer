@@ -603,3 +603,55 @@ describe('RunView skipped items', () => {
     expect(screen.queryByText(/Sitecore skipped/)).not.toBeInTheDocument();
   });
 });
+
+describe('RunView language copy', () => {
+  const PROD: Env = { id: 'prod', name: 'Acme · Production', contextId: 'c3' };
+  const row = (n: number) => ({ itemId: `i${n}`, path: `/sitecore/content/Home/P${n}` });
+  const result = (target: Env, added: number, updated: number, skipped: number, failed = 0) => ({
+    target,
+    added: Array.from({ length: added }, (_, n) => row(n).itemId),
+    updated: Array.from({ length: updated }, (_, n) => row(100 + n).itemId),
+    skipped: Array.from({ length: skipped }, (_, n) => ({ ...row(200 + n), action: 'skip' as const, reason: 'notOnTarget' as const })),
+    failed: Array.from({ length: failed }, (_, n) => ({ ...row(300 + n), error: 'HTTP 500' })),
+  });
+  const LANG = 'Chinese (zh-CN)';
+
+  it('names the language while running and offers Cancel', () => {
+    const { onCancel } = setup({ kind: 'language', language: LANG });
+    expect(screen.getByRole('heading', { level: 1, name: 'Copying Chinese (zh-CN) to Acme · QA' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel copy' }));
+    expect(onCancel).toHaveBeenCalled();
+  });
+
+  it("says what it did on each target when it's done", () => {
+    done('language', { language: LANG, targets: [QA, PROD], info: undefined, results: [result(QA, 12, 3, 4), result(PROD, 2, 0, 1)] });
+    expect(screen.getByRole('heading', { level: 1, name: 'Language copied' })).toBeInTheDocument();
+    expect(screen.getByText('Chinese (zh-CN) from Acme · Development is now in Acme · QA and Acme · Production.')).toBeInTheDocument();
+    const outcome = screen.getByRole('list', { name: 'Outcome' });
+    expect(within(outcome).getAllByRole('listitem').map((l) => l.textContent)).toEqual([
+      'Copied Chinese (zh-CN) to Acme · QA: 12 added, 3 updated, 4 skipped.',
+      'Copied Chinese (zh-CN) to Acme · Production: 2 added, 0 updated, 1 skipped.',
+    ]);
+  });
+
+  it('when items failed, counts them and says Try again copies only those', () => {
+    const { onAgain } = setup({ kind: 'language', language: LANG, running: false, result: 'fail', results: [result(QA, 1, 0, 0, 2)] });
+    expect(screen.getByRole('heading', { level: 1, name: 'Copy failed' })).toBeInTheDocument();
+    expect(screen.getByText('Copied Chinese (zh-CN) to Acme · QA: 1 added, 0 updated, 0 skipped, 2 failed.')).toBeInTheDocument();
+    expect(screen.getByText('Try again copies only the 2 items that failed.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onAgain).toHaveBeenCalled();
+  });
+
+  it('warns that a restore puts back every language, after a language copy only', () => {
+    const backups = [{ target: QA, onDownload: vi.fn(), onRestore: vi.fn() }];
+    const CAVEAT = 'This puts back every language of these items as it was before the copy, so any later edits to them, in any language, are lost.';
+    const first = done('language', { language: LANG, backups, results: [result(QA, 1, 0, 0)] });
+    fireEvent.click(screen.getByRole('button', { name: 'Restore Acme · QA' }));
+    expect(screen.getByText(CAVEAT)).toBeInTheDocument();
+    first.unmount();
+    done('transfer', { backups });
+    fireEvent.click(screen.getByRole('button', { name: 'Restore Acme · QA' }));
+    expect(screen.queryByText(CAVEAT)).not.toBeInTheDocument();
+  });
+});

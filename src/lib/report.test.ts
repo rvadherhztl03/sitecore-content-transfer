@@ -153,6 +153,39 @@ describe('buildReport', () => {
     expect(text(report())).not.toContain('Activity log');
   });
 
+  describe('a language copy', () => {
+    const LANG = 'Chinese (zh-CN)';
+    const row = (n: string, action: 'add' | 'update' | 'skip', reason?: 'noSourceVersion' | 'notOnTarget' | 'otherItem') => ({ itemId: n, path: `${HOME}/${n}`, action, reason });
+    const plan = { status: 'done', truncated: false, rows: [row('A', 'add'), row('B', 'update'), row('C', 'skip', 'noSourceVersion'), row('D', 'add')] } as const;
+
+    it('names the language and leaves out "If it exists"', () => {
+      const t = text(report({ language: { label: LANG } }));
+      expect(t).toContain('Language copy report');
+      expect(t).toContain("Language: Chinese (zh-CN) only. Other languages, shared fields and item IDs aren't written.");
+      expect(t).toContain(`${HOME} Item + everything below ${NEWS}`);
+      expect(t).not.toContain('If it exists');
+    });
+
+    it("has each target's plan, item by item", () => {
+      const t = text(report({ language: { label: LANG, plans: { q: plan } } }));
+      expect(t).toContain(`Chinese (zh-CN) on QA Item Plan ${HOME}/A Add a version ${HOME}/B Update its version ${HOME}/C Skip: No Chinese (zh-CN) version on Dev`);
+      expect(t).not.toContain('Outcome');
+    });
+
+    it('adds each item\'s outcome after a run, matched by ID or path', () => {
+      const result = { target: QA, added: ['A'], updated: [`${HOME}/B`], skipped: [plan.rows[2]], failed: [{ itemId: 'D', path: `${HOME}/D`, error: 'HTTP <500>' }] };
+      const t = text(report({ run: RUN, language: { label: LANG, plans: { q: plan }, results: [result] } }));
+      expect(t).toContain('Outcome: 1 added, 1 updated, 1 skipped, 1 failed');
+      expect(t).toContain(`${HOME}/A Add a version Added ${HOME}/B Update its version Updated ${HOME}/C Skip: No Chinese (zh-CN) version on Dev Skipped ${HOME}/D Add a version Failed: HTTP <500>`);
+    });
+
+    it('says when a plan failed, was still running, or stopped at the limit', () => {
+      expect(text(report({ language: { label: LANG, plans: { q: { status: 'failed', error: 'Timeout' } } } }))).toContain("Couldn't plan the copy: Timeout");
+      expect(text(report({ language: { label: LANG, plans: { q: { status: 'checking' } } } }))).toContain('Chinese (zh-CN) on QA Still planning.');
+      expect(text(report({ language: { label: LANG, plans: { q: { ...plan, truncated: true } } } }))).toContain('Only the first 5,000 items were planned.');
+    });
+  });
+
   it('escapes every value', () => {
     const evil = `/sitecore/content/<script>alert("x")</script>&'`;
     const html = report({

@@ -14,13 +14,19 @@ export type MissingLanguage = {
   body: { languageCode: string; regionCode?: string };
 };
 
-type Language = { name?: string | null; iso?: string | null; englishName?: string | null };
+export type Language = { name?: string | null; iso?: string | null; englishName?: string | null };
 
-const codeOf = (l: Language) => l.name || l.iso || '';
+export const codeOf = (l: Language) => l.name || l.iso || '';
+
+/** What the app calls a language: its English name without its region, then its code, as `Chinese (zh-CN)`. */
+export const languageLabel = (l: Language) => {
+  const code = codeOf(l);
+  return `${l.englishName?.replace(/\s*\(.*$/, '') || code.split('-')[0]} (${code})`;
+};
 
 // An empty list means the call told us nothing (every environment has at least its default language), not that
 // there are no languages: saying "the target lacks them all" would be wrong.
-async function languagesIn(client: SdkClient, env: Env): Promise<Language[]> {
+export async function languagesIn(client: SdkClient, env: Env): Promise<Language[]> {
   const { data } = await call<Language[]>(client, env, 'query', 'xmc.sites.listLanguages', {});
   const list = (Array.isArray(data) ? data : []).filter(codeOf);
   if (!list.length) throw new Error(`${env.name} listed no languages.`);
@@ -42,7 +48,7 @@ export async function scanLanguages(client: SdkClient, source: Env, target: Env)
       const code = codeOf(l);
       const [language, ...region] = code.split('-');
       // English name without its region ("French (France)" → "French"): the code already says which.
-      const label = `${l.englishName?.replace(/\s*\(.*$/, '') || language} (${code})`;
+      const label = languageLabel(l);
       // ponytail: adds the language and region only. A custom region code (en-EU), fallback and spell checker aren't copied.
       return { code, label, body: { languageCode: l.iso || language, ...(region.length ? { regionCode: region.join('-') } : {}) } };
     });

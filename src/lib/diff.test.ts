@@ -53,6 +53,12 @@ describe('fieldDiff', () => {
     }
   });
 
+  it('reads the item in a given language on both environments', async () => {
+    const { client, calls } = fakeClient({ [GQL]: fieldDiffReply({ 'ctx-dev': { [HOME]: { Title: '你好' } }, 'ctx-qa': { [HOME]: { Title: '旧' } } }) });
+    expect(await fieldDiff(client, DEV, QA, HOME, 'zh-CN')).toEqual([{ name: 'Title', source: '你好', target: '旧', changed: true }]);
+    for (const c of calls as any[]) expect(c.params.body.query).toContain(`item(where: { path: "${HOME}", database: "master", language: "zh-CN" })`);
+  });
+
   it('says which environment lacks the item', async () => {
     await expect(setup({ Title: 'A' }, undefined).diff()).rejects.toThrow(`${HOME} isn't on QA.`);
     await expect(setup(undefined, { Title: 'A' }).diff()).rejects.toThrow(`${HOME} isn't on Dev.`);

@@ -77,6 +77,14 @@ describe('scanRelated', () => {
     for (const c of lookups) expect(c.params.body.query).toContain('database: "master"');
   });
 
+  it("reads the items' fields in a given language, and looks up what they use as before", async () => {
+    const { client, calls } = fakeClient({ [GQL]: world({ 'ctx-dev': SOURCE, 'ctx-qa': [] }) });
+    expect(await scanRelated(client, DEV, QA, [row(HOME)], 'zh-CN')).toHaveLength(4);
+    const [fields, ...lookups] = (calls as any[]).map((c) => c.params.body.query as string);
+    expect(fields).toContain(`item(where: { path: "${HOME}", database: "master", language: "zh-CN" })`);
+    for (const q of lookups) expect(q).not.toContain('language:');
+  });
+
   it('skips what the list brings along and the items themselves', async () => {
     const { related } = await scan([row(HOME), row('/sitecore/content/Acme/Data', 'ItemAndDescendants')], []);
     expect(related.map((r) => r.itemPath)).toEqual(['/sitecore/media library/Acme/Hero']);

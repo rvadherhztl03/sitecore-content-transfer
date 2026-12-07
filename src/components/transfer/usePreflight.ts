@@ -35,12 +35,13 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // A side scan's result, or why it failed: its failure is reported rather than failing the check.
 const settle = <T>(scan: Promise<T>): Promise<{ value?: T; error?: string }> => scan.then((value) => ({ value }), (e) => ({ error: message(e) }));
 
-// One target's check: the pre-flight check itself, with the side scans alongside it.
-async function check(client: SdkClient, source: Env, target: Env, trees: DataTree[]): Promise<Preflight> {
+// One target's check: the pre-flight check itself, with the side scans alongside it. The related-content scan reads
+// the items in `language` (a one-language copy), or in their default language.
+async function check(client: SdkClient, source: Env, target: Env, trees: DataTree[], language?: string): Promise<Preflight> {
   try {
     const [checks, related, defs, languages, locked, workflow] = await Promise.all([
       runPreflight(client, source, target, trees),
-      settle(scanRelated(client, source, target, trees)),
+      settle(scanRelated(client, source, target, trees, language)),
       settle(scanDefinitions(client, source, target, trees)),
       settle(scanLanguages(client, source, target)),
       settle(scanLocks(client, target, trees)),
@@ -69,15 +70,22 @@ async function check(client: SdkClient, source: Env, target: Env, trees: DataTre
  * Checks each target for the route and list, in parallel, again whenever any of them changes; each target's result
  * shows as soon as it's ready (keyed by target id). A finished check can be run again on its own (`recheck`). Without a
  * source, targets or items it doesn't run and returns undefined; a result for an older route or list is never returned.
+ * `language`: the one language a copy writes, which the related-content scan reads the items in.
  */
-export function usePreflights(client: SdkClient | null, source: Env | undefined, targets: Env[], trees: DataTree[]): Record<string, Preflight> | undefined {
-  const key = client && source && targets.length && trees.length ? JSON.stringify([source.id, targets.map((t) => t.id), trees]) : null;
+export function usePreflights(
+  client: SdkClient | null,
+  source: Env | undefined,
+  targets: Env[],
+  trees: DataTree[],
+  language?: string,
+): Record<string, Preflight> | undefined {
+  const key = client && source && targets.length && trees.length ? JSON.stringify([source.id, targets.map((t) => t.id), trees, language]) : null;
   const [result, setResult] = useState<{ key: string; values: Record<string, Preflight> }>();
   // The key whose results are still wanted, so a check that finishes for an older route or list is dropped.
   const live = useRef<string | null>(null);
 
   const run = (target: Env): Promise<void> =>
-    check(client!, source!, target, trees).then((value) => {
+    check(client!, source!, target, trees, language).then((value) => {
       if (live.current !== key) return;
       const next = value.status === 'done' ? { ...value, recheck: () => run(target) } : value;
       setResult((r) => ({ key: key!, values: { ...(r?.key === key ? r.values : {}), [target.id]: next } }));
@@ -90,7 +98,7 @@ export function usePreflights(client: SdkClient | null, source: Env | undefined,
     return () => {
       live.current = null;
     };
-    // The key stands for the source, targets and list.
+    // The key stands for the source, targets, list and language.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 

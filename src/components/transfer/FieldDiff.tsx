@@ -7,7 +7,8 @@ import { cn } from '@/lib/utils';
 import { mdiLoading } from '@mdi/js';
 import { useEffect, useId, useState } from 'react';
 
-type Props = { client: SdkClient; source: Env; target: Env; itemPath: string };
+/** `language`: compare the latest version in that language (a one-language copy), not the default language. */
+type Props = { client: SdkClient; source: Env; target: Env; itemPath: string; language?: string };
 
 type State = { status: 'loading' } | { status: 'failed'; error: string } | { status: 'done'; fields: FieldValue[] };
 
@@ -93,20 +94,20 @@ function FieldRow({ field, source, target }: { field: FieldValue; source: Env; t
  * Which fields of an item differ between the environments, with each side's full value on request. Reads both
  * environments when mounted, so mount it only once it's opened.
  */
-export function FieldDiff({ client, source, target, itemPath }: Props) {
+export function FieldDiff({ client, source, target, itemPath, language }: Props) {
   const [state, setState] = useState<State>({ status: 'loading' });
   const [all, setAll] = useState(false);
 
   useEffect(() => {
     let live = true;
-    fieldDiff(client, source, target, itemPath).then(
+    fieldDiff(client, source, target, itemPath, language).then(
       (fields) => live && setState({ status: 'done', fields }),
       (e) => live && setState({ status: 'failed', error: e instanceof Error ? e.message : String(e) }),
     );
     return () => {
       live = false;
     };
-  }, [client, source, target, itemPath]);
+  }, [client, source, target, itemPath, language]);
 
   const fields = state.status === 'done' ? state.fields : [];
   const changed = fields.filter((f) => f.changed);
@@ -128,7 +129,7 @@ export function FieldDiff({ client, source, target, itemPath }: Props) {
       {state.status === 'done' && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-muted-foreground text-xs break-words">{`${source.name} compared with ${target.name}: default language, latest version. Revision and updated dates are left out.`}</p>
+            <p className="text-muted-foreground text-xs break-words">{`${source.name} compared with ${target.name}: ${language ?? 'default language'}, latest version. Revision and updated dates are left out.`}</p>
             <Button type="button" variant="outline" size="sm" className={BTN} aria-pressed={all} onClick={() => setAll(!all)}>
               {`Show all fields (${fields.length})`}
             </Button>

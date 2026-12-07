@@ -2,6 +2,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Flow } from '@/components/transfer/Flow';
+import * as language from '@/lib/language';
 import { newTree } from '@/lib/queue';
 import type { Env } from '@/lib/sdk';
 import { TIMING } from '@/lib/transfer';
@@ -17,6 +18,18 @@ import {
   type RelatedFake,
 } from '@/test/fakeClient';
 import { entriesIn, historyReply, historyStore, isHistory, type HistoryStore } from '@/test/fakeHistory';
+
+// The language-copy engine is tested on its own; here each test gives it the answers it needs.
+vi.mock('@/lib/language', () => ({
+  LANGUAGE_LIMIT: 5000,
+  probeLanguageApi: vi.fn(),
+  missingSupport: vi.fn(),
+  sourceItems: vi.fn(),
+  planTarget: vi.fn(),
+  languageSteps: vi.fn(),
+  runLanguageCopy: vi.fn(),
+}));
+const lib = vi.mocked(language);
 
 const DEV: Env = { id: 'dev', name: 'Acme · Development', contextId: 'ctx-dev', tenantName: 'acme-dev' };
 const QA: Env = { id: 'qa', name: 'Acme · QA', contextId: 'ctx-qa', tenantName: 'acme-qa' };
@@ -82,6 +95,7 @@ function setup({
   find,
   related,
   compare,
+  languages,
 }: {
   mode?: 'transfer' | 'export';
   envs?: Env[];
@@ -89,10 +103,15 @@ function setup({
   find?: Find | Handler;
   related?: Record<string, RelatedFake[]>;
   compare?: Record<string, Record<string, CompareFake>>;
+  /** Each environment's languages (`listLanguages`), by context ID; every one has only `en` without it. */
+  languages?: Record<string, { name: string; englishName?: string }[]>;
 } = {}) {
   // Every environment has /sitecore/system/Modules, where the run history goes.
   const history = historyStore('ctx-dev', 'ctx-qa', 'ctx-prod');
-  const { client, calls } = fakeClient(handlers(overrides, find, related, compare, history));
+  const { client, calls } = fakeClient({
+    ...handlers(overrides, find, related, compare, history),
+    ...(languages && { 'xmc.sites.listLanguages': (p: any) => ({ data: languages[p.query.sitecoreContextId] ?? [{ name: 'en' }] }) }),
+  });
   const onHome = vi.fn();
   const view = render(<Flow client={client} mode={mode} envs={envs} onHome={onHome} />);
   return { client, calls, onHome, history, ...view };
@@ -986,6 +1005,206 @@ describe('Flow', () => {
     });
   });
 
+  describe('One language', () => {
+    const ZH = { name: 'zh-CN', englishName: 'Chinese (Simplified, PRC)' };
+    // Development has Chinese; QA and Production have it too unless a test says otherwise.
+    const EN = { name: 'en', englishName: 'English' };
+    const LANGS = { 'ctx-dev': [EN, ZH], 'ctx-qa': [EN, ZH], 'ctx-prod': [EN, ZH] };
+    const API = { itemLanguageArg: true, itemVersionField: true, addVersion: null, updateInputs: ['itemId', 'language', 'version', 'fields'], itemFieldFields: ['name', 'value'] };
+    const HOME_ROW = { itemId: 'home-id', path: HOME };
+    // What the next run does on each target, by context ID: the item IDs that fail there.
+    let failing: Record<string, string[]>;
+
+    beforeEach(() => {
+      failing = {};
+      vi.mocked(lib.probeLanguageApi).mockReset().mockResolvedValue(API);
+      vi.mocked(lib.missingSupport).mockReset().mockReturnValue([]);
+      vi.mocked(lib.sourceItems).mockReset().mockResolvedValue({ items: [{ ...HOME_ROW, hasVersion: true }], truncated: false });
+      vi.mocked(lib.planTarget).mockReset().mockResolvedValue([{ ...HOME_ROW, action: 'update' }]);
+      vi.mocked(lib.languageSteps)
+        .mockReset()
+        .mockImplementation((source, targets, code, _publish, backups) => ({
+          labels: [...backups.map((b) => `Back up ${b.name}`), `Read ${code} from ${source.name}`, ...targets.map((t) => `Write ${code} to ${t.name}`)],
+          writeAt: targets.map((_, k) => backups.length + 1 + k),
+        }));
+      // Backs up, reads, then writes each target: the items in `failing` fail there, the rest are updated.
+      vi.mocked(lib.runLanguageCopy)
+        .mockReset()
+        .mockImplementation(async (_client, opts, cb) => {
+          let i = 0;
+          const step = (status: 'done' | 'fail') => (cb.onStepChange(i, 'running'), cb.onStepChange(i++, status));
+          for (const t of opts.targets.filter((t) => t.backup?.length)) {
+            cb.onBackup?.(new Blob(['backup']), t.env);
+            step('done');
+          }
+          step('done');
+          const results = opts.targets.map(({ env, only }) => {
+            const ids = only ?? [HOME_ROW.itemId];
+            const failed = ids.filter((id) => failing[env.contextId]?.includes(id)).map((itemId) => ({ itemId, path: HOME, error: 'HTTP 500' }));
+            step(failed.length ? 'fail' : 'done');
+            return { target: env, added: [], updated: ids.filter((id) => !failed.some((f) => f.itemId === id)), skipped: [], failed };
+          });
+          return { ok: results.every((r) => !r.failed.length), results };
+        });
+    });
+
+    const languageSelect = () => screen.getByRole('combobox', { name: 'Language' });
+    async function pickChinese() {
+      fireEvent.click(screen.getByRole('radio', { name: /^One language/ }));
+      await waitFor(() => expect(languageSelect()).toBeEnabled());
+      fireEvent.change(languageSelect(), { target: { value: 'zh-CN' } });
+    }
+    async function toCopyReview(languages: typeof LANGS = LANGS) {
+      const view = setup({ languages });
+      await pickChinese();
+      await toContent();
+      addPath();
+      click('Review transfer');
+      await checked();
+      return view;
+    }
+    const start = () => screen.getByRole('button', { name: 'Start copy' });
+
+    it('offers Everything, picked, or One language with the source\'s languages; Continue waits for a pick', async () => {
+      setup({ languages: LANGS });
+      expect(screen.getByRole('radio', { name: /^Everything/ })).toBeChecked();
+      expect(screen.queryByRole('combobox', { name: 'Language' })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('radio', { name: /^One language/ }));
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+      await waitFor(() => expect(languageSelect()).toBeEnabled());
+      expect(within(languageSelect()).getAllByRole('option').map((o) => o.textContent)).toEqual(['Pick a language', 'English (en)', 'Chinese (zh-CN)']);
+      fireEvent.change(languageSelect(), { target: { value: 'zh-CN' } });
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+      expect(within(stepBar()).getByText('Acme · Development → Acme · QA · master · Chinese (zh-CN) only')).toBeInTheDocument();
+    });
+
+    it('changing the source resets the language', async () => {
+      setup({ languages: LANGS });
+      await pickChinese();
+      fireEvent.click(radio('From', PROD));
+      expect(languageSelect()).toHaveValue('');
+      expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    });
+
+    it("says when the source's languages can't be listed", async () => {
+      const view = setup();
+      view.unmount();
+      const { client } = fakeClient({ ...handlers(), 'xmc.sites.listLanguages': () => ({ status: 500, error: { title: 'Boom' } }) });
+      render(<Flow client={client} mode="transfer" envs={[DEV, QA]} onHome={vi.fn()} />);
+      fireEvent.click(screen.getByRole('radio', { name: /^One language/ }));
+      expect(await screen.findByText("Couldn't list the languages of Acme · Development: HTTP 500: Boom")).toBeInTheDocument();
+    });
+
+    it('is not offered on an export', () => {
+      setup({ mode: 'export' });
+      expect(screen.queryByRole('group', { name: 'What to copy' })).not.toBeInTheDocument();
+    });
+
+    it('hides the "If it exists" choice on Content', async () => {
+      setup({ languages: LANGS });
+      await pickChinese();
+      await toContent();
+      addPath();
+      expect(screen.queryByText('If it exists')).not.toBeInTheDocument();
+    });
+
+    it('plans the copy on Review and enables Start once every check is in', async () => {
+      await toCopyReview();
+      expect(screen.getByRole('heading', { level: 1, name: 'Ready to copy Chinese (zh-CN)' })).toBeInTheDocument();
+      expect(await screen.findByText('0 versions to add · 1 to update · 0 skipped')).toBeInTheDocument();
+      await waitFor(() => expect(start()).toBeEnabled());
+      expect(lib.sourceItems).toHaveBeenCalledWith(expect.anything(), DEV, [newTree(HOME)], 'zh-CN', expect.any(AbortSignal));
+      expect(vi.mocked(lib.probeLanguageApi).mock.calls.map(([, env]) => env.id)).toEqual(['dev', 'qa']);
+    });
+
+    it('keeps Start off while the target lacks the language, and offers to add it', async () => {
+      await toCopyReview({ ...LANGS, 'ctx-qa': [EN] });
+      expect(await screen.findByRole('button', { name: 'Add it to Acme · QA' })).toBeEnabled();
+      expect(screen.getByText("Acme · QA doesn't have Chinese (zh-CN), so nothing can be copied in it. Add it first: Start stays off until then.")).toBeInTheDocument();
+      await screen.findByText('0 versions to add · 1 to update · 0 skipped');
+      expect(start()).toBeDisabled();
+    });
+
+    it("keeps Start off while an environment's authoring API can't do the copy, and names the gap", async () => {
+      vi.mocked(lib.missingSupport).mockImplementation(() => ['add a version in a language']);
+      await toCopyReview();
+      expect(await screen.findByRole('note', { name: /^Acme · QA's authoring API can't add a version in a language/ })).toBeInTheDocument();
+      await screen.findByText('0 versions to add · 1 to update · 0 skipped');
+      expect(start()).toBeDisabled();
+    });
+
+    it('copies with the steps the engine names, backs up what it writes, and records the language in history', async () => {
+      const names = downloads();
+      const { history } = await toCopyReview();
+      await waitFor(() => expect(start()).toBeEnabled());
+      fireEvent.click(start());
+      expect(await screen.findByRole('heading', { level: 1, name: 'Language copied' })).toBeInTheDocument();
+      const backup = [{ itemPath: HOME, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }];
+      expect(lib.languageSteps).toHaveBeenCalledWith(DEV, [QA], 'Chinese (zh-CN)', false, [QA]);
+      expect(lib.runLanguageCopy).toHaveBeenCalledWith(
+        expect.anything(),
+        { source: DEV, targets: [{ env: QA, backup }], trees: [newTree(HOME)], language: 'zh-CN', languageLabel: 'Chinese (zh-CN)', publish: false },
+        expect.objectContaining({ onBackup: expect.any(Function) }),
+        expect.any(AbortSignal),
+      );
+      expect(screen.getByText('Copied Chinese (zh-CN) to Acme · QA: 0 added, 1 updated, 0 skipped.')).toBeInTheDocument();
+      expect(names[0]).toMatch(/^backup-Acme · QA-/);
+      await waitFor(() => expect(entriesIn(history, 'ctx-qa')).toHaveLength(1));
+      expect(entriesIn(history, 'ctx-qa')[0]).toMatchObject({ kind: 'language', language: 'zh-CN', target: QA.name, result: 'success' });
+    });
+
+    it('Try again copies only the failed items, on the targets they failed on, without a new backup', async () => {
+      downloads();
+      failing = { 'ctx-prod': [HOME_ROW.itemId] };
+      setup({ languages: LANGS });
+      fireEvent.click(radio('To', PROD));
+      await pickChinese();
+      await toContent();
+      addPath();
+      click('Review transfer');
+      await checked();
+      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      await waitFor(() => expect(start()).toBeEnabled());
+      fireEvent.click(start());
+      expect(await screen.findByRole('heading', { level: 1, name: 'Copy failed' })).toBeInTheDocument();
+      expect(screen.getByText('Try again copies only the item that failed.')).toBeInTheDocument();
+      failing = {};
+      click('Try again');
+      expect(await screen.findByRole('heading', { level: 1, name: 'Language copied' })).toBeInTheDocument();
+      expect(vi.mocked(lib.runLanguageCopy).mock.calls[1][1].targets).toEqual([{ env: PROD, only: [HOME_ROW.itemId] }]);
+      expect(lib.languageSteps).toHaveBeenLastCalledWith(DEV, [PROD], 'Chinese (zh-CN)', false, []);
+      // Both backups from the first run can still be restored: both targets were written.
+      expect(screen.getByRole('button', { name: 'Restore Acme · QA' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Restore Acme Production' })).toBeInTheDocument();
+    });
+
+    it('Restore warns that it puts back every language', async () => {
+      downloads();
+      await toCopyReview();
+      await waitFor(() => expect(start()).toBeEnabled());
+      fireEvent.click(start());
+      await screen.findByRole('heading', { level: 1, name: 'Language copied' });
+      click('Restore Acme · QA');
+      expect(screen.getByText('This puts back every language of these items as it was before the copy, so any later edits to them, in any language, are lost.')).toBeInTheDocument();
+    });
+
+    it('Download report names the language and the plan, and after the run each outcome', async () => {
+      downloads();
+      const saved = () => Promise.all(vi.mocked(URL.createObjectURL).mock.calls.map(([b]) => (b as Blob).text()));
+      await toCopyReview();
+      await waitFor(() => expect(start()).toBeEnabled());
+      click('Download report');
+      const [review] = await saved();
+      expect(review).toContain('<title>Language copy report: Acme · Development → Acme · QA</title>');
+      expect(review).toContain('Chinese (zh-CN) on Acme · QA');
+      expect(review).toContain('Update its version');
+      fireEvent.click(start());
+      await screen.findByRole('heading', { level: 1, name: 'Language copied' });
+      click('Download report');
+      expect((await saved()).at(-1)).toContain('<strong>Outcome:</strong> 0 added, 1 updated, 0 skipped');
+    });
+  });
+
   it('export success downloads once and Download package downloads again', async () => {
     const create = vi.fn(() => 'blob:pkg');
     const revoke = vi.fn();
@@ -999,7 +1218,8 @@ describe('Flow', () => {
     click('Create package');
     expect(await screen.findByText('Package ready')).toBeInTheDocument();
     expect(create).toHaveBeenCalledTimes(1);
-    expect(revoke).not.toHaveBeenCalled();
+    // An earlier test's download can still revoke its own URL (a second after its click) while this one runs.
+    expect(revoke).not.toHaveBeenCalledWith('blob:pkg');
     await waitFor(() => expect(revoke).toHaveBeenCalledWith('blob:pkg'), { timeout: 1500 });
     expect(names[0]).toMatch(/^contentTransfer-Acme · Development-\d{4}-\d{2}-\d{2}\.zip$/);
     expect(ofKey(calls, 'saveChunk')).toHaveLength(0);
