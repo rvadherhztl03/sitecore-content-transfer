@@ -13,7 +13,13 @@ export const listOf = (names: string[]) => (names.length < 2 ? names.join('') : 
 
 /** Why a language copy skips an item on a target; `language` as `Chinese (zh-CN)`. */
 export const skipReason = (reason: string | undefined, language: string, source: string, target: string) =>
-  reason === 'noSourceVersion' ? `No ${language} version on ${source}` : reason === 'otherItem' ? `A different item on ${target}` : `Not on ${target}`;
+  reason === 'noSourceVersion'
+    ? `No ${language} version on ${source}`
+    : reason === 'otherItem'
+      ? `A different item on ${target}`
+      : reason === 'nothingToWrite'
+        ? `No ${language} fields to write on ${target}`
+        : `Not on ${target}`;
 
 /** A language copy's outcome on one target: "12 added, 3 updated, 4 skipped", and how many failed when some did. */
 export const copyCounts = (r: { added: unknown[]; updated: unknown[]; skipped: unknown[]; failed: unknown[] }) =>

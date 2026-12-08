@@ -1,4 +1,5 @@
-import { childrenOf } from '@/lib/compare';
+import { CHILDREN_LIMIT, childrenOf } from '@/lib/compare';
+import { fieldDiff, type FieldValue } from '@/lib/diff';
 import { inParallel } from '@/lib/parallel';
 import { sameId } from '@/lib/preflight';
 import { item } from '@/lib/related';
@@ -11,6 +12,7 @@ import { backUp, publishStep, retrying, runSteps, type DataTree, type RunCallbac
  * - `itemVersionField`: an item has a `version` number, 0 (or null) when it has none in the language read.
  * - `addVersion`: a mutation named like `add…Version` taking an `input` that names the item (`itemId` or `path`) and a
  *   `language`, with the input's field names; null when there's none, and the Agent API adds versions instead.
+ * - `deleteVersion`: likewise a `delete…Version` mutation, to take back a version the copy added but couldn't write.
  * - `updateInputs`: `updateItem`'s input fields (`itemId`, `language`, `version`, `fields`, …).
  * - `itemFieldFields`: the fields of an item's field (`name`, `value` and, where offered, a standard-value flag such as
  *   `containsStandardValue`).
@@ -19,6 +21,7 @@ export type LanguageApi = {
   itemLanguageArg: boolean;
   itemVersionField: boolean;
   addVersion: { name: string; inputs: string[] } | null;
+  deleteVersion: { name: string; inputs: string[] } | null;
   updateInputs: string[];
   itemFieldFields: string[];
 };
@@ -48,12 +51,14 @@ export async function probeLanguageApi(client: SdkClient, env: Env): Promise<Lan
   const mutations: SchemaField[] = schema?.mutationType?.fields ?? [];
   const item = queries.find((f) => f.name === 'item');
   const add = mutations.find((f) => /add\w*version/i.test(f.name) && argType(f, 'input'));
+  const del = mutations.find((f) => /delete\w*version/i.test(f.name) && argType(f, 'input'));
   // The second query asks for each type the first one named, by alias.
   const asked = (
     [
       ['w', argType(item, 'where'), INPUT],
       ['u', argType(mutations.find((f) => f.name === 'updateItem'), 'input'), INPUT],
       ['a', argType(add, 'input'), INPUT],
+      ['d', argType(del, 'input'), INPUT],
       ['i', named(item?.type), OBJECT],
     ] as const
   ).filter(([, name]) => name);
@@ -63,11 +68,16 @@ export async function probeLanguageApi(client: SdkClient, env: Env): Promise<Lan
   const inputs = (k: string): string[] => (types[k]?.inputFields ?? []).map((f: { name: string }) => f.name);
   const itemFields: Named[] = types.i?.fields ?? [];
   const field = itemFields.find((f) => f.name === 'field')?.type;
-  const addInputs = inputs('a');
+  // A version mutation the copy can use: one that names the item and the language.
+  const usable = (f: SchemaField | undefined, k: string) => {
+    const ins = inputs(k);
+    return f && ins.includes('language') && (ins.includes('itemId') || ins.includes('path')) ? { name: f.name, inputs: ins } : null;
+  };
   return {
     itemLanguageArg: inputs('w').includes('language'),
     itemVersionField: itemFields.some((f) => f.name === 'version'),
-    addVersion: add && addInputs.includes('language') && (addInputs.includes('itemId') || addInputs.includes('path')) ? { name: add.name, inputs: addInputs } : null,
+    addVersion: usable(add, 'a'),
+    deleteVersion: usable(del, 'd'),
     updateInputs: inputs('u'),
     itemFieldFields: (field?.fields ?? field?.ofType?.fields ?? []).map((f) => f.name),
   };
@@ -83,6 +93,9 @@ export function missingSupport(api: LanguageApi): string[] {
     // ponytail: without an add-version mutation the Agent API adds the version; this only asks that updateItem can name
     // a version too. Unverified live: if the Agent API refuses, the item fails and the log says why.
     !api.addVersion && !update('version') && 'add a version in a language',
+    // Without the flag, a field inheriting its standard value looks like one holding the same value, and writing it
+    // would break the inheritance on the target.
+    !api.itemFieldFields.some((f) => STANDARD_FLAG.test(f)) && 'tell which fields inherit their standard value',
   ].filter((gap): gap is string => !!gap);
 }
 
@@ -126,10 +139,14 @@ async function readAll<T, R>(
 
 export type SourceItem = { itemId: string; path: string; hasVersion: boolean };
 
+/** Says a folder's children were cut at CHILDREN_LIMIT, so some items below it were never read. */
+export const WIDE_NOTE = `A folder has more than ${CHILDREN_LIMIT.toLocaleString('en-US')} children; only the first ${CHILDREN_LIMIT.toLocaleString('en-US')} were read.`;
+
 /**
  * The items the rows bring on the source (each by its scope, walked a level at a time as Compare does), once each, and
- * whether each has a version in `language`. Stops at LANGUAGE_LIMIT items (`truncated`). A row the source lacks gives
- * nothing (the pre-flight check names it).
+ * whether each has a version in `language`. `truncated` when it left items out: it stops at LANGUAGE_LIMIT items, and
+ * `wide` when a parent gave CHILDREN_LIMIT children (the most a read gives, so there may be more). A row the source
+ * lacks gives nothing (the pre-flight check names it).
  */
 export async function sourceItems(
   client: SdkClient,
@@ -137,7 +154,7 @@ export async function sourceItems(
   trees: DataTree[],
   language: string,
   signal?: AbortSignal,
-): Promise<{ items: SourceItem[]; truncated: boolean }> {
+): Promise<{ items: SourceItem[]; truncated: boolean; wide?: boolean }> {
   const roots = await readAll(client, source, 'LanguageRoots', trees, BATCH, (t, j) => item(`r${j}`, 'path', t.itemPath, 'itemId path'), (d, j) => d[`r${j}`], signal);
   const found = new Map<string, { itemId: string; path: string }>();
   let truncated = false;
@@ -161,8 +178,11 @@ export async function sourceItems(
     keep(roots[i]);
     if (t.scope !== 'SingleItem') walk(roots[i].path, t.scope === 'ItemAndDescendants', level);
   });
+  let wide = false;
   while (level.length && !truncated) {
     const kids = await childrenOf(client, source, level.map((l) => l.path), signal);
+    // Compare's read stops at CHILDREN_LIMIT children without saying so: a full page may mean more were left out.
+    if (kids.some((k) => k.length >= CHILDREN_LIMIT)) wide = true;
     const next: typeof level = [];
     level.forEach((l, i) =>
       kids[i].forEach((c) => {
@@ -174,25 +194,35 @@ export async function sourceItems(
   }
   const list = [...found.values()];
   const has = await readAll(client, source, 'LanguageVersions', list, BATCH, (it, j) => at(`v${j}`, 'itemId', guid(it.itemId), language, 'version'), (d, j) => !!d[`v${j}`]?.version, signal);
-  return { items: list.map((it, i) => ({ ...it, hasVersion: has[i] })), truncated };
+  return { items: list.map((it, i) => ({ ...it, hasVersion: has[i] })), truncated: truncated || wide, wide };
 }
 
-export type LanguageRow = { itemId: string; path: string; action: 'add' | 'update' | 'skip'; reason?: 'noSourceVersion' | 'notOnTarget' | 'otherItem' };
+/** `nothingToWrite`: found only by a run, when none of the item's fields is one the copy writes on the target. */
+export type LanguageRow = {
+  itemId: string;
+  path: string;
+  action: 'add' | 'update' | 'skip';
+  reason?: 'noSourceVersion' | 'notOnTarget' | 'otherItem' | 'nothingToWrite';
+};
 
-// A row, and for an update the number of the target's latest version in the language.
-type Planned = { row: LanguageRow; version?: number };
+// A row, the item's template on the target and, for an update, the number of the target's latest version in the language.
+type Planned = { row: LanguageRow; template?: string; version?: number };
 
 async function plan(client: SdkClient, target: Env, items: SourceItem[], language: string): Promise<Planned[]> {
   const asked = items.filter((i) => i.hasVersion);
-  // By path, as the pre-flight check matches: what's there, and its version in the language.
+  // By path, as the pre-flight check matches: what's there, its template, and its version in the language.
   const there = await readAll(
     client,
     target,
     'LanguageTarget',
     asked,
     BATCH,
-    (it, j) => `${item(`p${j}`, 'path', it.path, 'itemId')}\n${at(`v${j}`, 'path', it.path, language, 'version')}`,
-    (d, j) => ({ id: d[`p${j}`]?.itemId as string | undefined, version: d[`v${j}`]?.version as number | null | undefined }),
+    (it, j) => `${item(`p${j}`, 'path', it.path, 'itemId template { templateId }')}\n${at(`v${j}`, 'path', it.path, language, 'version')}`,
+    (d, j) => ({
+      id: d[`p${j}`]?.itemId as string | undefined,
+      template: d[`p${j}`]?.template?.templateId as string | undefined,
+      version: d[`v${j}`]?.version as number | null | undefined,
+    }),
   );
   let n = 0;
   return items.map((it): Planned => {
@@ -201,7 +231,7 @@ async function plan(client: SdkClient, target: Env, items: SourceItem[], languag
     const t = there[n++];
     if (!t.id) return { row: { ...row, action: 'skip', reason: 'notOnTarget' } };
     if (!sameId(t.id, it.itemId)) return { row: { ...row, action: 'skip', reason: 'otherItem' } };
-    return t.version ? { row: { ...row, action: 'update' }, version: t.version } : { row: { ...row, action: 'add' } };
+    return t.version ? { row: { ...row, action: 'update' }, template: t.template, version: t.version } : { row: { ...row, action: 'add' }, template: t.template };
   });
 }
 
@@ -214,20 +244,27 @@ export async function planTarget(client: SdkClient, target: Env, items: SourceIt
   return (await plan(client, target, items, language)).map((p) => p.row);
 }
 
-/** One field of an item's version: `shared` and `blob` (an Attachment field) from its definition; `standard` when its value is the standard value. */
+/** One field of an item's version: `shared` and `blob` (an Attachment field) from its definition; `standard` when it inherits its standard value. */
 export type FieldInfo = { name: string; value: string; shared: boolean; blob: boolean; standard: boolean };
 export type FieldWrite = { name: string; value: string } | { name: string; reset: true };
+/** A field's definition on a template: shared by all languages, or an Attachment (blob). */
+export type FieldDef = { shared: boolean; blob: boolean };
 
 // Fields Sitecore maintains itself (lower case: field names ignore case).
 const NEVER_WRITE = new Set(['__revision', '__updated', '__updated by', '__created', '__created by', '__lock']);
 
 /**
- * What a copy writes: every field but the shared ones, the blobs and those Sitecore maintains. A field holding its
- * standard value is reset, so it keeps inheriting on the target.
+ * What a copy writes: every field but the shared ones, the blobs and those Sitecore maintains, and only where the
+ * target's own template (`target`, by lower-case name) has the field and doesn't share it either: a field shared on the
+ * target but not on the source would otherwise change the target's other languages. A field inheriting its standard
+ * value is reset, so it keeps inheriting on the target.
  */
-export function fieldsToWrite(fields: FieldInfo[]): FieldWrite[] {
+export function fieldsToWrite(fields: FieldInfo[], target: Map<string, FieldDef>): FieldWrite[] {
   return fields
-    .filter((f) => !f.shared && !f.blob && !NEVER_WRITE.has(f.name.toLowerCase()))
+    .filter((f) => {
+      const there = target.get(f.name.toLowerCase());
+      return !f.shared && !f.blob && !NEVER_WRITE.has(f.name.toLowerCase()) && !!there && !there.shared && !there.blob;
+    })
     .map((f): FieldWrite => (f.standard ? { name: f.name, reset: true } : { name: f.name, value: f.value }));
 }
 
@@ -235,81 +272,120 @@ export function fieldsToWrite(fields: FieldInfo[]): FieldWrite[] {
 const FIELD_BATCH = 20;
 // An item field's standard-value flag, when the API offers one (e.g. containsStandardValue).
 const STANDARD_FLAG = /^(contains|is|has)standardvalue$/i;
-// Every field of the item, standard ones too, with `flag` when asked.
-const fieldsOf = (flag?: string) => `fields(excludeStandardFields: false) { nodes { name value${flag ? ` ${flag}` : ''} } }`;
-// A template's base templates, its standard values item, and the field definitions in its sections (Shared is a checkbox;
-// Attachment is the blob type).
+// A template's base templates and the field definitions in its sections (Shared is a checkbox; Attachment is the blob type).
 const TEMPLATE =
-  'itemId b: field(name: "__Base template") { value } sv: field(name: "__Standard values") { value } ' +
+  'itemId b: field(name: "__Base template") { value } ' +
   'children(first: 100) { nodes { children(first: 1000) { nodes { name shared: field(name: "Shared") { value } type: field(name: "Type") { value } } } } }';
 
-type Def = { shared: boolean; blob: boolean };
 type FieldNode = { name: string; value?: string | null } & Record<string, unknown>;
+/** A template's field definitions by lower-case name, or why they couldn't be read. */
+type Defs = Map<string, FieldDef> | string;
 
 /**
- * Each template's field definitions by lower-case name, its own and then its base templates' (the nearest wins), and with
- * `language`, its standard values in that language. Reads each template once, a level of base templates at a time.
+ * Each template's field definitions on `env`, its own and then its base templates' (the nearest wins), or why not: a
+ * template it, or one of its base templates, that `env` doesn't return. Reads each template once, a level of base
+ * templates at a time.
  */
-async function templatesOf(client: SdkClient, env: Env, ids: string[], language?: string) {
-  const own = new Map<string, { defs: Map<string, Def>; base: string[]; sv?: string }>();
+async function templatesOf(client: SdkClient, env: Env, ids: string[]): Promise<Map<string, Defs>> {
+  // null: not returned.
+  const own = new Map<string, { defs: Map<string, FieldDef>; base: string[] } | null>();
   const wanted = [...new Set(ids.map(guid))];
   let next = wanted;
   while (next.length) {
     const got = await readAll(client, env, 'LanguageTemplates', next, BATCH, (id, j) => item(`t${j}`, 'itemId', id, TEMPLATE), (d, j) => d[`t${j}`]);
     next.forEach((id, i) => {
       const t = got[i];
-      const defs = new Map<string, Def>();
-      for (const s of t?.children?.nodes ?? [])
+      if (!t) return own.set(id, null);
+      const defs = new Map<string, FieldDef>();
+      for (const s of t.children?.nodes ?? [])
         for (const f of s.children?.nodes ?? []) defs.set(f.name.toLowerCase(), { shared: f.shared?.value === '1', blob: /^attachment$/i.test(f.type?.value ?? '') });
-      const base = ((t?.b?.value as string | undefined) ?? '').split('|').map((b) => b.trim()).filter(Boolean).map(guid);
-      own.set(id, { defs, base, sv: t?.sv?.value || undefined });
+      const base = ((t.b?.value as string | undefined) ?? '').split('|').map((b) => b.trim()).filter(Boolean).map(guid);
+      own.set(id, { defs, base });
     });
-    next = [...new Set([...own.values()].flatMap((t) => t.base))].filter((id) => !own.has(id));
+    next = [...new Set([...own.values()].flatMap((t) => t?.base ?? []))].filter((id) => !own.has(id));
   }
-  const all = (id: string, seen: Set<string>): Map<string, Def> => {
+  const all = (id: string, seen: Set<string>): Defs => {
     seen.add(id);
-    const defs = new Map(own.get(id)?.defs);
-    for (const b of own.get(id)?.base ?? []) if (!seen.has(b)) for (const [k, v] of all(b, seen)) if (!defs.has(k)) defs.set(k, v);
+    const t = own.get(id);
+    if (!t) return `Couldn't read the field definitions of ${id} on ${env.name}.`;
+    const defs = new Map(t.defs);
+    for (const b of t.base) {
+      if (seen.has(b)) continue;
+      const more = all(b, seen);
+      if (typeof more === 'string') return more;
+      for (const [k, v] of more) if (!defs.has(k)) defs.set(k, v);
+    }
     return defs;
   };
-  const withSv = language ? wanted.filter((id) => own.get(id)?.sv) : [];
-  const svs = await readAll(client, env, 'LanguageStandardValues', withSv, FIELD_BATCH, (id, j) => at(`s${j}`, 'itemId', guid(own.get(id)!.sv!), language!, fieldsOf()), (d, j) =>
-    new Map(((d[`s${j}`]?.fields?.nodes ?? []) as FieldNode[]).map((f) => [f.name.toLowerCase(), f.value ?? ''])),
-  );
-  return new Map(wanted.map((id) => [id, { defs: all(id, new Set()), standard: svs[withSv.indexOf(id)] }]));
+  return new Map(wanted.map((id) => [id, all(id, new Set())]));
 }
 
 /**
- * Each item's fields in its latest version in `language`, keyed by the IDs given; an item without a version there (or
- * not found) is left out. `standard` comes from the API's standard-value flag when `api` (probed here when not given)
- * found one, else from comparing with the item's template's standard values item in the language.
+ * Each item's fields in its latest version in `language`, keyed by the IDs given, or why they can't be used (its
+ * template's field definitions couldn't be read); an item without a version there (or not found) is left out.
+ * `standard` is the API's standard-value flag, found by `api` (probed here when not given). Without one it throws:
+ * a field inheriting its standard value can't be told from one holding the same value.
  */
-export async function readLanguage(client: SdkClient, env: Env, itemIds: string[], language: string, api?: LanguageApi): Promise<Map<string, FieldInfo[]>> {
+export async function readLanguage(client: SdkClient, env: Env, itemIds: string[], language: string, api?: LanguageApi): Promise<Map<string, FieldInfo[] | string>> {
   const flag = (api ?? (await probeLanguageApi(client, env))).itemFieldFields.find((f) => STANDARD_FLAG.test(f));
-  const body = `version template { templateId } ${fieldsOf(flag)}`;
+  if (!flag) throw new Error(`${env.name}'s authoring API can't tell which fields inherit their standard value.`);
+  const body = `version template { templateId } fields(excludeStandardFields: false) { nodes { name value ${flag} } }`;
   const read = await readAll(client, env, 'LanguageFields', itemIds, FIELD_BATCH, (id, j) => at(`f${j}`, 'itemId', guid(id), language, body), (d, j) =>
     d[`f${j}`] as { version?: number | null; template?: { templateId?: string } | null; fields?: { nodes?: FieldNode[] } } | null,
   );
   const ids = read.flatMap((r) => (r?.version && r.template?.templateId ? [r.template.templateId] : []));
-  const templates = await templatesOf(client, env, ids, flag ? undefined : language);
-  const out = new Map<string, FieldInfo[]>();
+  const templates = await templatesOf(client, env, ids);
+  const out = new Map<string, FieldInfo[] | string>();
   itemIds.forEach((id, i) => {
     const r = read[i];
     if (!r?.version) return;
-    const t = templates.get(guid(r.template?.templateId ?? ''));
+    const defs = templates.get(guid(r.template?.templateId ?? '')) ?? `Couldn't read its template on ${env.name}.`;
+    if (typeof defs === 'string') return out.set(id, defs);
     out.set(
       id,
       (r.fields?.nodes ?? []).map((f) => {
-        const def = t?.defs.get(f.name.toLowerCase());
-        const value = f.value ?? '';
-        const standard = flag ? f[flag] === true : t?.standard?.get(f.name.toLowerCase()) === value;
+        const def = defs.get(f.name.toLowerCase());
         // ponytail: a field with no definition found counts as shared, so it's never written; matched by name, so two
         // fields of the same name on one template share the nearest definition.
-        return { name: f.name, value, shared: def?.shared ?? true, blob: def?.blob ?? false, standard };
+        return { name: f.name, value: f.value ?? '', shared: def?.shared ?? true, blob: def?.blob ?? false, standard: f[flag] === true };
       }),
     );
   });
   return out;
+}
+
+/**
+ * What the copy writes to each planned item on `target`: its source fields (`fields`, from readLanguage) checked against
+ * the target's own template (fieldsToWrite), or why it can't say. Reads the target's templates, never writes.
+ */
+async function writesOn(client: SdkClient, source: Env, target: Env, planned: Planned[], fields: Map<string, FieldInfo[] | string>) {
+  const defs = await templatesOf(client, target, planned.flatMap((p) => (p.template ? [p.template] : [])));
+  return new Map(
+    planned.map((p): [string, FieldWrite[] | string] => {
+      const got = fields.get(p.row.itemId) ?? `it couldn't be read on ${source.name}.`;
+      const there = (p.template && defs.get(guid(p.template))) || `Couldn't read its template on ${target.name}.`;
+      return [p.row.itemId, typeof got === 'string' ? got : typeof there === 'string' ? there : fieldsToWrite(got, there)];
+    }),
+  );
+}
+
+/**
+ * The field diff (diff.ts) of one item a language copy updates, cut to the fields the copy writes there, a reset one
+ * marked `reset`. Reads both environments; throws when it can't say what the copy writes.
+ */
+export async function languageDiff(client: SdkClient, source: Env, target: Env, row: { itemId: string; path: string }, language: string): Promise<FieldValue[]> {
+  const [diff, fields, planned] = await Promise.all([
+    fieldDiff(client, source, target, row.path, language),
+    readLanguage(client, source, [row.itemId], language),
+    plan(client, target, [{ ...row, hasVersion: true }], language),
+  ]);
+  const writes = (await writesOn(client, source, target, planned, fields)).get(row.itemId)!;
+  if (typeof writes === 'string') throw new Error(writes);
+  const by = new Map(writes.map((w) => [w.name.toLowerCase(), w]));
+  return diff.flatMap((f) => {
+    const w = by.get(f.name.toLowerCase());
+    return w ? [{ ...f, ...('reset' in w && { reset: true as const }) }] : [];
+  });
 }
 
 /** Run step labels and, per target, the index of its "Write" step. */
@@ -351,35 +427,73 @@ function updateMutation(api: LanguageApi, itemId: string, language: string, vers
   return `mutation LanguageWrite {\n  updateItem(input: { ${input.join(', ')} }) { item { itemId } }\n}`;
 }
 
-// The payload's own fields aren't probed, so it asks for __typename only.
-function addMutation({ name, inputs }: { name: string; inputs: string[] }, row: LanguageRow, language: string) {
+// Adds a version, or with `version` deletes that one, through a probed mutation. The payload's own fields aren't
+// probed, so it asks for __typename only.
+function versionMutation(op: string, { name, inputs }: { name: string; inputs: string[] }, row: LanguageRow, language: string, version?: number) {
   const input = [
     inputs.includes('itemId') ? `itemId: ${JSON.stringify(guid(row.itemId))}` : `path: ${JSON.stringify(row.path)}`,
     `language: ${JSON.stringify(language)}`,
+    ...(version && inputs.includes('version') ? [`version: ${version}`] : []),
     ...(inputs.includes('database') ? ['database: "master"'] : []),
   ];
-  return `mutation LanguageAddVersion {\n  ${name}(input: { ${input.join(', ')} }) { __typename }\n}`;
+  return `mutation ${op} {\n  ${name}(input: { ${input.join(', ')} }) { __typename }\n}`;
+}
+
+/**
+ * Takes back the version an add just made, after its fields couldn't be written, so no empty version waits for the next
+ * publish. Only with a delete-version mutation, and only when the item's one version in the language is version 1 (the
+ * plan found none, so that's the one added); otherwise it says where the empty version was left.
+ */
+async function undoAdd(client: SdkClient, env: Env, api: LanguageApi, row: LanguageRow, language: string, label: string, cb: RunCallbacks) {
+  const left = () => cb.onLog(`An empty ${label} version was left on ${row.path}. Delete it in Content Editor before the next publish.`, 'error');
+  if (!api.deleteVersion) return left();
+  try {
+    const latest = (await graphql(client, env, `query LanguageAdded {\n${at('v0', 'itemId', guid(row.itemId), language, 'version')}\n}`, {}))?.v0?.version;
+    if (latest !== 1) return left();
+    await graphql(client, env, versionMutation('LanguageDeleteVersion', api.deleteVersion, row, language, 1), {});
+    cb.onLog(`Deleted the ${label} version just added to ${row.path}, since its fields couldn't be written.`, 'warning');
+  } catch {
+    left();
+  }
 }
 
 /**
  * Writes one planned item: for `update`, its fields into the target's latest version in the language; for `add`, a new
  * version first, then its fields. Field writes are retried on brief failures; adding a version never is, since a repeat
- * could add a second one.
+ * could add a second one. Once a version is added its fields are written even if the run is cancelled meanwhile, and
+ * if they can't be, the version is taken back (undoAdd) and the item fails.
  */
-async function writeItem(client: SdkClient, env: Env, api: LanguageApi, { row, version }: Planned, writes: FieldWrite[], language: string, cb: RunCallbacks, signal?: AbortSignal) {
-  const update = async (list: FieldWrite[], v?: number) => {
-    if (list.length) await retrying(env, cb, signal, () => graphql(client, env, updateMutation(api, row.itemId, language, v, list), {}));
+async function writeItem(
+  client: SdkClient,
+  env: Env,
+  api: LanguageApi,
+  { row, version }: Planned,
+  writes: FieldWrite[],
+  language: string,
+  label: string,
+  cb: RunCallbacks,
+  signal?: AbortSignal,
+) {
+  // `stop`: the signal that may stop the retries; none once a version was added.
+  const update = async (list: FieldWrite[], v?: number, stop?: AbortSignal) => {
+    if (list.length) await retrying(env, cb, stop, () => graphql(client, env, updateMutation(api, row.itemId, language, v, list), {}));
   };
-  if (row.action === 'update') return update(writes, version);
-  if (api.addVersion) {
-    await graphql(client, env, addMutation(api.addVersion, row, language), {});
-    return update(writes);
+  if (row.action === 'update') return update(writes, version, signal);
+  let rest = writes;
+  if (api.addVersion) await graphql(client, env, versionMutation('LanguageAddVersion', api.addVersion, row, language), {});
+  else {
+    // The Agent API adds the version and writes its values in one call, but can't reset a field: the resets follow.
+    // ponytail: unverified live; it takes the item ID without braces and the fields by name.
+    const values = Object.fromEntries(writes.flatMap((w) => ('value' in w ? [[w.name, w.value]] : [])));
+    await call(client, env, 'mutate', AGENT_UPDATE, { path: { itemId: guid(row.itemId).slice(1, -1) }, body: { language, createNewVersion: true, fields: values } });
+    rest = writes.filter((w) => 'reset' in w);
   }
-  // The Agent API adds the version and writes its values in one call, but can't reset a field: the resets follow.
-  // ponytail: unverified live; it takes the item ID without braces and the fields by name.
-  const values = Object.fromEntries(writes.flatMap((w) => ('value' in w ? [[w.name, w.value]] : [])));
-  await call(client, env, 'mutate', AGENT_UPDATE, { path: { itemId: guid(row.itemId).slice(1, -1) }, body: { language, createNewVersion: true, fields: values } });
-  return update(writes.filter((w) => 'reset' in w));
+  try {
+    await update(rest);
+  } catch (e) {
+    await undoAdd(client, env, api, row, language, label, cb);
+    throw e;
+  }
 }
 
 /**
@@ -424,8 +538,9 @@ export async function runLanguageCopy(
     begin(backups.length, `Reading ${label} from ${source.name}.`);
     const api = await probeLanguageApi(client, source);
     if (!api.itemLanguageArg || !api.itemVersionField) throw new Error(`${source.name}'s authoring API can't read an item in a given language, so nothing was copied.`);
-    const { items, truncated } = await sourceItems(client, source, trees, language, signal);
-    if (truncated) cb.onLog(`The list holds more than ${num(LANGUAGE_LIMIT)} items on ${source.name}; only the first ${num(LANGUAGE_LIMIT)} are copied.`, 'warning');
+    const { items, truncated, wide } = await sourceItems(client, source, trees, language, signal);
+    if (wide) cb.onLog(`${WIDE_NOTE} Copy the items below it in another run.`, 'warning');
+    else if (truncated) cb.onLog(`The list holds more than ${num(LANGUAGE_LIMIT)} items on ${source.name}; only the first ${num(LANGUAGE_LIMIT)} are copied.`, 'warning');
     const mine = (only?: string[]) => (only ? items.filter((i) => only.some((id) => sameId(id, i.itemId))) : items);
     // Only what some target may write: every item with a version, unless each target names its own (Try again).
     const wanted = [...new Set(targets.flatMap((t) => mine(t.only)).filter((i) => i.hasVersion).map((i) => i.itemId))];
@@ -444,14 +559,24 @@ export async function runLanguageCopy(
         if (gaps.length) throw new Error(`${env.name}'s authoring API can't ${gaps.join(', or ')}.`);
         const planned = await plan(client, env, mine(only), language);
         result.skipped = planned.filter((p) => p.row.action === 'skip').map((p) => p.row);
-        const todo = planned.filter((p) => p.row.action !== 'skip');
+        // Everything an item needs is read and checked before anything is written to it, so no version is added to an
+        // item that then can't be written: one whose field definitions can't be read fails, one with nothing to write is skipped.
+        const writes = await writesOn(client, source, env, planned.filter((p) => p.row.action !== 'skip'), fields);
+        const todo: (Planned & { writes: FieldWrite[] })[] = [];
+        for (const p of planned) {
+          const w = writes.get(p.row.itemId);
+          if (!w) continue;
+          if (typeof w === 'string') {
+            result.failed.push({ itemId: p.row.itemId, path: p.row.path, error: w });
+            cb.onLog(`Couldn't write ${label} to ${p.row.path} on ${env.name}: ${w}`, 'error');
+          } else if (!w.length) result.skipped.push({ ...p.row, action: 'skip', reason: 'nothingToWrite' });
+          else todo.push({ ...p, writes: w });
+        }
         let n = 0;
         await inParallel(todo, async (p) => {
           const { row } = p;
           try {
-            const got = fields.get(row.itemId);
-            if (!got) throw new Error(`it couldn't be read on ${source.name}.`);
-            await writeItem(client, env, target, p, fieldsToWrite(got), language, cb, signal);
+            await writeItem(client, env, target, p, p.writes, language, label, cb, signal);
             (row.action === 'add' ? result.added : result.updated).push(row.path);
             cb.onLog(row.action === 'add' ? `Added ${label} to ${row.path}.` : `Updated ${label} on ${row.path}.`, 'info');
           } catch (e) {
