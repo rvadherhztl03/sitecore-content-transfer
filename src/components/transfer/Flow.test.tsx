@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Flow } from '@/components/transfer/Flow';
 import * as language from '@/lib/language';
+import { buildPackage } from '@/lib/package';
 import { newTree } from '@/lib/queue';
 import type { Env } from '@/lib/sdk';
 import { TIMING } from '@/lib/transfer';
@@ -1034,7 +1035,9 @@ describe('Flow', () => {
           let i = 0;
           const step = (status: 'done' | 'fail') => (cb.onStepChange(i, 'running'), cb.onStepChange(i++, status));
           for (const t of opts.targets.filter((t) => t.backup?.length)) {
-            cb.onBackup?.(new Blob(['backup']), t.env);
+            // A package Restore can read back.
+            const items = t.backup!.map((b) => ({ path: b.itemPath, id: HOME_ROW.itemId, scope: b.scope, mergeStrategy: b.mergeStrategy }));
+            cb.onBackup?.(await buildPackage([{ chunkSet: 0, index: 0, isMedia: false, data: new Blob(['backup']) }], items), t.env);
             step('done');
           }
           step('done');
@@ -1176,6 +1179,69 @@ describe('Flow', () => {
       // Both backups from the first run can still be restored: both targets were written.
       expect(screen.getByRole('button', { name: 'Restore Acme · QA' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Restore Acme Production' })).toBeInTheDocument();
+    });
+
+    it("keeps Start off when it can't check that the target has the language", async () => {
+      const view = setup();
+      view.unmount();
+      const { client } = fakeClient({
+        ...handlers(),
+        'xmc.sites.listLanguages': (p: any) => (p.query.sitecoreContextId === 'ctx-qa' ? { status: 500, error: { title: 'Boom' } } : { data: [EN, ZH] }),
+      });
+      render(<Flow client={client} mode="transfer" envs={[DEV, QA]} onHome={vi.fn()} />);
+      await pickChinese();
+      await toContent();
+      addPath();
+      click('Review transfer');
+      await checked();
+      expect(await screen.findByRole('note', { name: "Couldn't check that Acme · QA has Chinese (zh-CN)." })).toHaveTextContent('HTTP 500: Boom. Start stays off until it can.');
+      await screen.findByText('0 versions to add · 1 to update · 0 skipped');
+      expect(start()).toBeDisabled();
+    });
+
+    it('after Try again, the result and the report cover every target of the first run', async () => {
+      downloads();
+      const saved = () => Promise.all(vi.mocked(URL.createObjectURL).mock.calls.map(([b]) => (b as Blob).text()));
+      failing = { 'ctx-prod': [HOME_ROW.itemId] };
+      setup({ languages: LANGS });
+      fireEvent.click(radio('To', PROD));
+      await pickChinese();
+      await toContent();
+      addPath();
+      click('Review transfer');
+      await checked();
+      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      await waitFor(() => expect(start()).toBeEnabled());
+      fireEvent.click(start());
+      await screen.findByRole('heading', { level: 1, name: 'Copy failed' });
+      failing = {};
+      click('Try again');
+      await screen.findByRole('heading', { level: 1, name: 'Language copied' });
+      expect(within(screen.getByRole('list', { name: 'Outcome' })).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+        'Copied Chinese (zh-CN) to Acme · QA: 0 added, 1 updated, 0 skipped.',
+        'Copied Chinese (zh-CN) to Acme Production: 0 added, 1 updated, 0 skipped.',
+      ]);
+      expect(screen.getByText('Chinese (zh-CN) from Acme · Development is now in Acme · QA and Acme Production.')).toBeInTheDocument();
+      click('Download report');
+      const report = (await saved()).at(-1)!;
+      expect(report).toContain('Chinese (zh-CN) on Acme · QA');
+      expect(report).toContain('Chinese (zh-CN) on Acme Production');
+      expect(report.match(/<strong>Outcome:<\/strong> 0 added, 1 updated, 0 skipped</g)).toHaveLength(2);
+    });
+
+    it('a restore after a published language copy publishes only that language', async () => {
+      downloads();
+      const { calls } = await toCopyReview();
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Publish Chinese (zh-CN) to Experience Edge when done' }));
+      await waitFor(() => expect(start()).toBeEnabled());
+      fireEvent.click(start());
+      await screen.findByRole('heading', { level: 1, name: 'Language copied' });
+      click('Restore Acme · QA');
+      click('Restore now');
+      expect(await screen.findByRole('heading', { level: 1, name: 'Restore complete' })).toBeInTheDocument();
+      const publishes = (calls as any[]).filter((c) => c.params?.body?.query?.includes('publishItem'));
+      expect(publishes).toHaveLength(1);
+      expect(publishes[0].params.body.query).toContain('languages: ["zh-CN"]');
     });
 
     it('Restore warns that it puts back every language', async () => {

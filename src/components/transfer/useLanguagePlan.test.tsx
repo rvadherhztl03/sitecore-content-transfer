@@ -21,7 +21,7 @@ const QA: Env = { id: 'q', name: 'QA', contextId: 'ctx-qa' };
 const PROD: Env = { id: 'p', name: 'Prod', contextId: 'ctx-prod' };
 const HOME = '/sitecore/content/Home';
 const TREES: DataTree[] = [{ itemPath: HOME, scope: 'ItemAndChildren', mergeStrategy: 'OverrideExistingItem' }];
-const API = { itemLanguageArg: true, itemVersionField: true, addVersion: null, updateInputs: ['itemId', 'language', 'version', 'fields'], itemFieldFields: ['name', 'value'] };
+const API = { itemLanguageArg: true, itemVersionField: true, addVersion: null, deleteVersion: null, updateInputs: ['itemId', 'language', 'version', 'fields'], itemFieldFields: ['name', 'value'] };
 const ITEMS = [{ itemId: 'h', path: HOME, hasVersion: true }];
 const row = (itemId: string, action: 'add' | 'update' | 'skip') => ({ itemId, path: `${HOME}/${itemId}`, action });
 
@@ -98,9 +98,11 @@ describe('canCopy', () => {
 
   it('is true once every probe found what it needs, every target is planned and has the language', () => {
     expect(canCopy(ready, checked, [QA], 'zh-CN')).toBe(true);
-    // A language check that couldn't run doesn't block, like the other checks.
-    expect(canCopy(ready, { q: { status: 'done', checks: new Map(), languagesError: 'Boom' } }, [QA], 'zh-CN')).toBe(true);
-    expect(canCopy(ready, { q: { status: 'failed', error: 'Boom' } }, [QA], 'zh-CN')).toBe(true);
+  });
+
+  it("is false when it couldn't check that a target has the language: the check failed, or its language check did", () => {
+    expect(canCopy(ready, { q: { status: 'done', checks: new Map(), languagesError: 'Boom' } }, [QA], 'zh-CN')).toBe(false);
+    expect(canCopy(ready, { q: { status: 'failed', error: 'Boom' } }, [QA], 'zh-CN')).toBe(false);
   });
 
   it('is false while anything is still checking, a probe found gaps or failed, a plan failed, or a target lacks the language', () => {

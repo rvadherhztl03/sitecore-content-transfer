@@ -57,6 +57,16 @@ const COPY_CHOICES = [
 // A target the run writes to: what to back up there first and, on Try again of a language copy, the only items to copy.
 type LanguageTarget = { env: Env; backup?: DataTree[]; only?: string[] };
 
+/**
+ * A language copy's results after a Try again: on each target it retried, what it added, updated and skipped adds to what
+ * the earlier runs did, and what still failed is what failed now; the other targets keep their results.
+ */
+const mergeResults = (before: LanguageResult[], retry: LanguageResult[]): LanguageResult[] =>
+  before.map((b) => {
+    const r = retry.find((x) => x.target.id === b.target.id);
+    return r ? { ...b, added: [...b.added, ...r.added], updated: [...b.updated, ...r.updated], skipped: [...b.skipped, ...r.skipped], failed: r.failed } : b;
+  });
+
 /** The transfer and export flow: Route ▸ Content ▸ Review ▸ Run. Owns the route, the queue and the run. */
 export function Flow({ client, mode, envs, onHome }: Props) {
   const transfer = mode === 'transfer';
@@ -203,7 +213,8 @@ export function Flow({ client, mode, envs, onHome }: Props) {
       withHistory(client, record, async (cb, signal) => {
         const opts = { source: src, targets: plan, trees, language: lang.code, languageLabel: lang.label, publish };
         const { ok, results } = await runLanguageCopy(client, opts, { ...cb, onBackup }, signal);
-        setLanguageResults(results);
+        // The result screen and the report go on covering every target of the first run.
+        setLanguageResults(retry ? mergeResults(retry, results) : results);
         return ok;
       }),
     );
@@ -251,6 +262,9 @@ export function Flow({ client, mode, envs, onHome }: Props) {
     );
   };
 
+  // The targets a run wrote to; for a language copy, every target of its first run, even after a Try again of some.
+  const ranTargets = () => (ranLanguage && languageResults?.length ? languageResults.map((r) => r.target) : (run?.targets ?? []));
+
   // The route, the list, the checks and, once started, the run, as one HTML file. A run reports the route it started with.
   const downloadReport = () => {
     const at = new Date();
@@ -258,7 +272,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
     const html = buildReport({
       mode,
       source: run?.source ?? source!,
-      targets: run ? (run.targets ?? []) : targets,
+      targets: run ? ranTargets() : targets,
       trees,
       preflights: run ? ranChecks : preflights,
       run,
@@ -312,7 +326,9 @@ export function Flow({ client, mode, envs, onHome }: Props) {
         const publish = withPublish
           ? items.map((i): DataTree => ({ itemPath: i.path, scope: i.scope as Scope, mergeStrategy: i.mergeStrategy as MergeStrategy }))
           : undefined;
-        const ok = await runImport(client, { target: tgt, database: DATABASE, parts, publish }, cb, signal);
+        // After a language copy only that language was published, so only it goes back on the live site: publishing
+        // every language would also send the other languages' unpublished edits.
+        const ok = await runImport(client, { target: tgt, database: DATABASE, parts, publish, publishLanguages: ranLanguage && [ranLanguage.code] }, cb, signal);
         if (ok) setRestorable((ids) => ids.filter((id) => id !== tgt.id));
         return ok;
       });
@@ -326,7 +342,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
           language={ranLanguage?.label}
           results={copied ? languageResults : undefined}
           source={run.source}
-          targets={run.targets}
+          targets={copied ? ranTargets() : run.targets}
           steps={run.steps}
           progress={run.progress}
           logs={run.logs}

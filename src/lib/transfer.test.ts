@@ -638,6 +638,14 @@ describe('publish to Experience Edge', () => {
     expect(r.steps).toContainEqual([IMPORT_STEPS.length, 'done']);
   });
 
+  it('a restore after a language copy publishes only that language', async () => {
+    const { client, calls } = fakeClient(handlers());
+    const parts: PackagePart[] = [{ chunks: [{ data: new Blob(['a0']), isMedia: false }] }];
+    expect(await runImport(client, { target: QA, database: 'master', parts, publish: [ROWS[1]], publishLanguages: ['zh-CN'] }, recorder().cb)).toBe(true);
+    expect(mutations(calls)[0].params.body.query).toContain('languages: ["zh-CN"]');
+    expect(calls.some((c) => c.key === LANGS)).toBe(false);
+  });
+
   it('tries the publishing status again after a brief failure, but never the publish itself', async () => {
     const inner = gql(RUNNING_THEN_DONE);
     let failed = false;

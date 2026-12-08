@@ -247,7 +247,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
             key={t.id}
             // A copy needs only its own language on the target.
             preflight={copy && p?.status === 'done' ? { ...p, languages: p.languages?.filter((l) => l.code.toLowerCase() === copy.code.toLowerCase()) } : p}
-            languageCopy={!!copy}
+            languageCopy={copy?.label}
             source={source}
             target={t}
             // What concerns only the source is said once, with the first finished check.

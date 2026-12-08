@@ -1,7 +1,10 @@
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
 
-/** One field of an item on both environments; a side is `undefined` when its item lacks the field (e.g. templates differ). */
-export type FieldValue = { name: string; source?: string; target?: string; changed: boolean };
+/**
+ * One field of an item on both environments; a side is `undefined` when its item lacks the field (e.g. templates differ).
+ * `reset`: a language copy resets it to its standard value rather than writing the source's value.
+ */
+export type FieldValue = { name: string; source?: string; target?: string; changed: boolean; reset?: true };
 
 // Every save changes these, so they'd always differ.
 const IGNORED = new Set(['__Revision', '__Updated', '__Updated by']);

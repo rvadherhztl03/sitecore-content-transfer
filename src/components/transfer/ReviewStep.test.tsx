@@ -3,10 +3,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { ProdConfirm, ReviewStep, needsProdConfirm } from '@/components/transfer/ReviewStep';
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
+import { languageDiff } from '@/lib/language';
 import type { ItemCheck } from '@/lib/preflight';
 import type { Env } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 import { fakeClient, fieldDiffReply } from '@/test/fakeClient';
+
+// A language copy's field diff reads through the whole engine, tested in language.test.ts; here it answers directly.
+vi.mock('@/lib/language', async (original) => ({ ...(await original<typeof import('@/lib/language')>()), languageDiff: vi.fn() }));
 
 const DEV: Env = { id: 'd', name: 'Acme · Development', contextId: 'cd', tenantName: 'acme-dev' };
 const QA: Env = { id: 'q', name: 'Acme · QA', contextId: 'cq', tenantName: 'acme-qa' };
@@ -358,6 +362,12 @@ describe('ReviewStep in a language copy', () => {
     expect(within(list()).getAllByRole('listitem')).toHaveLength(20);
   });
 
+  it('notes a folder whose children were cut at 1,000', () => {
+    copy({ ...plan([]), targets: { [QA.id]: { status: 'done', rows: pages(1), truncated: true, wide: true } } });
+    expect(screen.getByRole('note', { name: 'A folder has more than 1,000 children; only the first 1,000 were read.' })).toBeInTheDocument();
+    expect(screen.queryByRole('note', { name: /first 5,000/ })).not.toBeInTheDocument();
+  });
+
   it('notes a plan cut at 5,000 items', () => {
     copy({ ...plan([]), targets: { [QA.id]: { status: 'done', rows: pages(1), truncated: true } } });
     expect(screen.getByRole('note', { name: 'Only the first 5,000 items are copied.' })).toHaveTextContent('Your list covers more than that on Acme · Development. Copy the rest in another run.');
@@ -374,16 +384,23 @@ describe('ReviewStep in a language copy', () => {
     expect(screen.getByRole('note')).toHaveTextContent("Couldn't plan the copy to Acme · QA: Timeout. Start stays off.");
   });
 
-  it('opens the field diff of an update in the language, on Show changes', async () => {
-    const { client, calls } = fakeClient({
-      'xmc.authoring.graphql': fieldDiffReply({ cd: { [HOME.itemPath]: { Title: '你好' } }, cq: { [HOME.itemPath]: { Title: '旧' } } }),
-    });
+  it('opens the field diff of an update in the language, on Show changes, with only what the copy writes', async () => {
+    vi.mocked(languageDiff).mockResolvedValue([
+      { name: 'Title', source: '你好', target: '旧', changed: true },
+      { name: 'Text', source: 'Default', target: 'Own', changed: true, reset: true },
+    ]);
+    const { client } = fakeClient({});
     copy(plan(ROWS), { client });
     // The items table has none of its own: the plan's update rows do.
     expect(screen.getAllByRole('button', { name: /^Show changes/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: `Show changes to ${HOME.itemPath}` }));
-    expect(await screen.findByText('Acme · Development compared with Acme · QA: zh-CN, latest version. Revision and updated dates are left out.')).toBeInTheDocument();
-    expect(calls.map((c) => c.params.body.query)).toEqual([expect.stringContaining('language: "zh-CN"'), expect.stringContaining('language: "zh-CN"')]);
+    expect(await screen.findByText('Acme · Development compared with Acme · QA: zh-CN, latest version. Only the fields the copy writes are shown.')).toBeInTheDocument();
+    expect(languageDiff).toHaveBeenCalledWith(client, DEV, QA, { itemId: HOME.itemPath, path: HOME.itemPath }, 'zh-CN');
+    const fields = within(screen.getByRole('list', { name: 'Fields' }));
+    expect(fields.getAllByRole('listitem').map((li) => li.firstElementChild!.textContent)).toEqual([
+      'TitleChangedShow values',
+      'TextReset to standard valueShow values',
+    ]);
   });
 
   it('names what an environment can\'t do, or why it couldn\'t be checked, and says Start stays off', () => {

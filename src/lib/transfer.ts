@@ -815,8 +815,11 @@ export async function runExport(
 
 export async function runImport(
   client: SdkClient,
-  /** `publish`: rows to publish to Experience Edge on the target once imported (+ Children expanded there), as a last step. */
-  opts: { target: Env; database: string; parts: PackagePart[]; publish?: DataTree[] },
+  /**
+   * `publish`: rows to publish to Experience Edge on the target once imported (+ Children expanded there), as a last
+   * step, in `publishLanguages` (by default every language the target has).
+   */
+  opts: { target: Env; database: string; parts: PackagePart[]; publish?: DataTree[]; publishLanguages?: string[] },
   cb: RunCallbacks,
   signal?: AbortSignal,
 ): Promise<boolean> {
@@ -855,7 +858,7 @@ export async function runImport(
 
     if (publish) {
       begin(4, `Publishing to Experience Edge on ${target.name}.`);
-      await publishStep(client, target, publish, cb, 4, true, 100, signal);
+      await publishStep(client, target, publish, cb, 4, true, 100, signal, opts.publishLanguages);
     }
     cb.onLog('Import complete.', 'success');
     return true;
