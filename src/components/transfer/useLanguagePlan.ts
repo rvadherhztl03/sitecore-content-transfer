@@ -8,8 +8,11 @@ import { useEffect, useState } from 'react';
 
 /** What an environment's authoring API can do for a language copy; `gaps` is empty when it can do it all. */
 export type ProbeState = { status: 'checking' } | { status: 'done'; api: LanguageApi; gaps: string[] } | { status: 'failed'; error: string };
-/** What one target gets: each item's add, update or skip. `truncated`: the source had more than LANGUAGE_LIMIT items. */
-export type TargetPlan = { status: 'checking' } | { status: 'done'; rows: LanguageRow[]; truncated: boolean } | { status: 'failed'; error: string };
+/**
+ * What one target gets: each item's add, update or skip. `truncated`: items were left out, past LANGUAGE_LIMIT or, with
+ * `wide`, below a folder with more children than one read gives (sourceItems).
+ */
+export type TargetPlan = { status: 'checking' } | { status: 'done'; rows: LanguageRow[]; truncated: boolean; wide?: boolean } | { status: 'failed'; error: string };
 /** Review's language plan: each environment's probe (source and targets) and each target's plan, by environment id. */
 export type LanguagePlan = { probes: Record<string, ProbeState>; targets: Record<string, TargetPlan> };
 
@@ -43,10 +46,10 @@ export function useLanguagePlan(client: SdkClient, source: Env | undefined, targ
     }
     // One read of the source serves every target.
     sourceItems(client, source!, trees, language!, ctrl.signal).then(
-      ({ items, truncated }) => {
+      ({ items, truncated, wide }) => {
         for (const t of targets) {
           planTarget(client, t, items, language!).then(
-            (rows) => set('targets', t.id, { status: 'done', rows, truncated }),
+            (rows) => set('targets', t.id, { status: 'done', rows, truncated, wide }),
             (e) => set('targets', t.id, { status: 'failed', error: message(e) }),
           );
         }
@@ -72,13 +75,17 @@ export const lacks = (p: Preflight | undefined, code: string) =>
 
 /**
  * Whether a one-language copy can start: every environment's probe found what the copy needs, every target is planned,
- * and every target's check has finished without finding the language missing there.
+ * and every target's check has finished and found the language there. A check that failed, or a language check that
+ * couldn't run, keeps it off: the copy can't write a language the target doesn't have.
  */
 export function canCopy(plan: LanguagePlan | undefined, preflights: Record<string, Preflight> | undefined, targets: Env[], code: string): boolean {
   if (!plan) return false;
   const probed = Object.values(plan.probes).every((p) => p.status === 'done' && !p.gaps.length);
   const planned = Object.values(plan.targets).every((t) => t.status === 'done');
-  const languages = targets.every((t) => preflights?.[t.id] && preflights[t.id].status !== 'checking' && !lacks(preflights[t.id], code));
+  const languages = targets.every((t) => {
+    const p = preflights?.[t.id];
+    return p?.status === 'done' && !!p.languages && !lacks(p, code);
+  });
   return probed && planned && languages;
 }
 

@@ -4,7 +4,7 @@ import { Note } from '@/components/transfer/Preflight';
 import type { LanguagePlan, ProbeState, TargetPlan } from '@/components/transfer/useLanguagePlan';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/lib/icon';
-import { LANGUAGE_LIMIT, type LanguageRow } from '@/lib/language';
+import { LANGUAGE_LIMIT, WIDE_NOTE, type LanguageRow } from '@/lib/language';
 import type { Env, SdkClient } from '@/lib/sdk';
 import { mdiChevronDown, mdiLoading } from '@mdi/js';
 import { useState, type ReactNode } from 'react';
@@ -84,7 +84,12 @@ export function LanguageTarget({ client, source, target, language, plan, probe, 
     body = (
       <>
         <p className="text-sm font-medium">{`${add.length} ${add.length === 1 ? 'version' : 'versions'} to add · ${update.length} to update · ${skip.length} skipped`}</p>
-        {plan.truncated && (
+        {plan.wide && (
+          <Note tone="warning" title={WIDE_NOTE}>
+            <span>{`Items below it on ${source.name} may be left out. Copy them in another run, from that folder's children.`}</span>
+          </Note>
+        )}
+        {plan.truncated && !plan.wide && (
           <Note
             tone="warning"
             title={`Only the first ${LANGUAGE_LIMIT.toLocaleString('en-US')} items are copied.`}
@@ -104,7 +109,7 @@ export function LanguageTarget({ client, source, target, language, plan, probe, 
               </span>
               {client && opened.has(r.path) && (
                 <div className="py-1.5">
-                  <FieldDiff client={client} source={source} target={target} itemPath={r.path} language={language.code} />
+                  <FieldDiff client={client} source={source} target={target} itemPath={r.path} language={language.code} itemId={r.itemId} />
                 </div>
               )}
             </>
@@ -148,6 +153,7 @@ export function ApiSupport({ envs, plan }: { envs: Env[]; plan?: LanguagePlan })
                       ['Reads an item in a language', yes(p.api.itemLanguageArg)],
                       ["Reports an item's version", yes(p.api.itemVersionField)],
                       ['Adds a version', p.api.addVersion ? `${p.api.addVersion.name}(${p.api.addVersion.inputs.join(', ')})` : 'No mutation found'],
+                      ['Deletes a version', p.api.deleteVersion ? `${p.api.deleteVersion.name}(${p.api.deleteVersion.inputs.join(', ')})` : 'No mutation found'],
                       ['updateItem inputs', p.api.updateInputs.join(', ') || 'None found'],
                       ['Item field fields', p.api.itemFieldFields.join(', ') || 'None found'],
                       ['Missing', p.gaps.length ? listOf(p.gaps) : 'Nothing'],

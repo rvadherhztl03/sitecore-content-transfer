@@ -128,13 +128,17 @@ type NotesProps = {
   onRemoveNotFound?(): void;
   onAddRelated?(): void;
   /**
-   * A one-language copy: the languages note (given only that language) says Start waits for it, and a different item
-   * at a path is skipped rather than added next to it.
+   * A one-language copy, by its language's label: the languages note (given only that language) says Start waits for it,
+   * a check that couldn't tell whether the target has it keeps Start off too, and a different item at a path is skipped
+   * rather than added next to it.
    */
-  languageCopy?: boolean;
+  languageCopy?: string;
 };
 
-/** The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks Start. */
+/**
+ * The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks
+ * Start, except in a language copy, where the target must be known to have the language.
+ */
 export function PreflightNotes(props: NotesProps) {
   // What the languages note added. It stays, and takes focus, when the check that follows takes the note away.
   const [added, setAdded] = useState<string>();
@@ -176,7 +180,14 @@ function Notes({
       </p>
     );
   }
+  // A language copy needs the language there, so not knowing keeps Start off (canCopy).
+  const unchecked = (error: string) => (
+    <Note tone="danger" title={`Couldn't check that ${target.name} has ${languageCopy}.`}>
+      <span className="break-words">{`${error.replace(/\.?$/, '.')} Start stays off until it can.`}</span>
+    </Note>
+  );
   if (preflight.status === 'failed') {
+    if (languageCopy) return unchecked(preflight.error);
     return <Note tone="warning" title={`Couldn't run the pre-flight check on ${target.name}: ${preflight.error}. You can still start.`} />;
   }
 
@@ -342,10 +353,11 @@ function Notes({
           writeConfirmed={writeConfirmed}
           recheck={preflight.recheck}
           onAdded={onLanguagesAdded}
-          required={languageCopy}
+          required={!!languageCopy}
         />
       )}
-      {languagesFailed && <Note tone="warning" title={`Couldn't compare languages for ${target.name}: ${languagesFailed.replace(/\.?$/, '.')} You can still start.`} />}
+      {languagesFailed &&
+        (languageCopy ? unchecked(languagesFailed) : <Note tone="warning" title={`Couldn't compare languages for ${target.name}: ${languagesFailed.replace(/\.?$/, '.')} You can still start.`} />)}
       {otherParents.length > 0 && (
         <Note tone="warning" title={`Different parent items on ${target.name}`}>
           {otherParents.flatMap((c) =>
