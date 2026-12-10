@@ -119,6 +119,19 @@ describe('envLabel', () => {
   });
 });
 
+describe('configured role', () => {
+  const env = (name: string, role: 'prod' | 'test' | 'dev') => ({ id: 'i', name, contextId: 'c', role });
+  it('overrides the name guess in envKind', () => {
+    expect(envKind(env('Acme Production', 'test'))).toBe('test');
+    expect(envKind(env('Content hub', 'prod'))).toBe('prod');
+  });
+  it("keeps the name's label when it agrees with the role, and names the role when it doesn't", () => {
+    expect(envLabel(env('acme-uat', 'test'))).toBe('UAT');
+    expect(envLabel(env('Acme Production', 'dev'))).toBe('Dev');
+    expect(envLabel(env('Content hub', 'prod'))).toBe('Prod');
+  });
+});
+
 describe('call', () => {
   const START = 'xmc.contentTransfer.completeChunkSetTransfer';
 

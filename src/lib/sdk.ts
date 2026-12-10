@@ -1,8 +1,19 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { ApplicationContext } from '@sitecore-marketplace-sdk/client';
 
-/** `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one. */
-export type Env = { id: string; name: string; contextId: string; tenantName?: string; liveContextId?: string };
+/**
+ * `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one.
+ * `role` and `blockAsTarget`: the environment's own settings (src/lib/settings.ts), once read.
+ */
+export type Env = {
+  id: string;
+  name: string;
+  contextId: string;
+  tenantName?: string;
+  liveContextId?: string;
+  role?: EnvKind;
+  blockAsTarget?: boolean;
+};
 
 /** `timeoutMs`: this request's own timeout, instead of the client's default (the SDK then throws CoreError TIMEOUT). */
 export type CallOptions = { params?: unknown; timeoutMs?: number };
@@ -58,27 +69,37 @@ const KINDS: [EnvKind, RegExp][] = [
   ['dev', /dev|local/i],
 ];
 
-/** Guesses the environment's role from its name and tenant name; prod beats test beats dev across both, `null` when neither says. */
+/**
+ * The environment's role: its configured `role`, else a guess from its name and tenant name (prod beats test beats dev
+ * across both), `null` when neither says.
+ */
 export function envKind(env: Env): EnvKind | null {
+  if (env.role) return env.role;
   const texts = [env.name, env.tenantName].filter((t): t is string => !!t);
   return KINDS.find(([, re]) => texts.some((t) => re.test(t)))?.[0] ?? null;
 }
 
-const LABELS: [string, RegExp][] = [
-  ['Prod', /prod|prd/i],
-  ['Live', /live/i],
-  ['Staging', /stag/i],
-  ['UAT', /uat/i],
-  ['QA', /qa/i],
-  ['Test', /test/i],
-  ['Dev', /dev/i],
-  ['Local', /local/i],
+const LABELS: [string, RegExp, EnvKind][] = [
+  ['Prod', /prod|prd/i, 'prod'],
+  ['Live', /live/i, 'prod'],
+  ['Staging', /stag/i, 'test'],
+  ['UAT', /uat/i, 'test'],
+  ['QA', /qa/i, 'test'],
+  ['Test', /test/i, 'test'],
+  ['Dev', /dev/i, 'dev'],
+  ['Local', /local/i, 'dev'],
 ];
+const ROLE_LABELS: Record<EnvKind, string> = { prod: 'Prod', test: 'Test', dev: 'Dev' };
 
-/** The environment's own type as a short badge label, from its name and tenant name; the first pattern matching either text wins, `null` when none does. */
+/**
+ * The environment's own type as a short badge label, from its name and tenant name; the first pattern matching either
+ * text wins, `null` when none does. A configured `role` that the name's label disagrees with wins: Prod, Test or Dev.
+ */
 export function envLabel(env: Env): string | null {
   const texts = [env.name, env.tenantName].filter((t): t is string => !!t);
-  return LABELS.find(([, re]) => texts.some((t) => re.test(t)))?.[0] ?? null;
+  const found = LABELS.find(([, re]) => texts.some((t) => re.test(t)));
+  if (env.role && found?.[2] !== env.role) return ROLE_LABELS[env.role];
+  return found?.[0] ?? null;
 }
 
 // Returns '' when there is nothing useful to say (undefined, empty string or `{}`).

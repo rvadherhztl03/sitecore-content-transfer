@@ -14,6 +14,9 @@ export type ItemCheck = {
   otherParents: string[];
   /** For "Replace it and everything below": the target's direct children the source doesn't have, which get deleted. */
   deleted: string[];
+  /** The item at this path on the target and its `__Revision`, as read now: what the drift check at Start compares with. */
+  targetId?: string;
+  targetRevision?: string;
 };
 
 type Child = { itemId: string; name: string };
@@ -45,7 +48,7 @@ async function lookup(client: SdkClient, env: Env, paths: string[], childrenOf: 
   const item = (alias: string, body: string) => `${alias}: item(where: { path: $${alias}, database: "master" }) { ${body} }`;
   const query = `query Preflight(${vars.map(([v]) => `$${v}: String!`).join(', ')}) {
   ${[
-    ...paths.map((_, i) => item(`p${i}`, 'itemId')),
+    ...paths.map((_, i) => item(`p${i}`, 'itemId r: field(name: "__Revision") { value }')),
     // ponytail: first 1,000 children only; the deletion list is a preview, not a guarantee.
     ...childrenOf.map((_, i) => item(`c${i}`, 'children(first: 1000) { nodes { itemId name } }')),
   ].join('\n  ')}
@@ -53,6 +56,7 @@ async function lookup(client: SdkClient, env: Env, paths: string[], childrenOf: 
   const data = (await graphql(client, env, query, Object.fromEntries(vars))) ?? {};
   return {
     ids: new Map(paths.map((p, i) => [key(p), data[`p${i}`]?.itemId as string | undefined])),
+    revisions: new Map(paths.map((p, i) => [key(p), data[`p${i}`]?.r?.value as string | undefined])),
     children: new Map(childrenOf.map((p, i) => [key(p), (data[`c${i}`]?.children?.nodes ?? []) as Child[]])),
   };
 }
@@ -75,6 +79,7 @@ export async function runPreflight(client: SdkClient, source: Env, target: Env, 
       missingParents: [],
       otherParents: [],
       deleted: [],
+      ...(there && { targetId: there, targetRevision: tgt.revisions.get(key(t.itemPath)) }),
     };
     if (id) {
       for (const p of parentsOf(t.itemPath)) {
