@@ -1,3 +1,4 @@
+import type { FlowStart } from '@/components/transfer/Flow';
 import { EnvironmentCards } from '@/components/transfer/EnvironmentCards';
 import { ActionBar, AppHeader, BTN, MAIN, PageHeading } from '@/components/transfer/Layout';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -11,12 +12,16 @@ import { cn } from '@/lib/utils';
 import { mdiArrowRight, mdiChevronDown, mdiRefresh } from '@mdi/js';
 import { useEffect, useState } from 'react';
 
-type Props = { client: SdkClient; envs: Env[]; onHome(): void };
+/**
+ * `onOpen`: opens a transfer prefilled from a run (Run again, Send to another environment). `initialEnvId` and
+ * `onEnvChange`: the environment shown, kept in the URL state.
+ */
+type Props = { client: SdkClient; envs: Env[]; onHome(): void; onOpen?(start: FlowStart): void; initialEnvId?: string; onEnvChange?(id: string): void };
 type State = { entries: HistoryEntry[]; loading: boolean; error: string | null };
 
 const PILL = 'inline-flex shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold';
 
-function Entry({ entry }: { entry: HistoryEntry }) {
+function Entry({ entry, onAgain, onElsewhere }: { entry: HistoryEntry; onAgain?(): void; onElsewhere?(): void }) {
   const count = entry.itemCount ?? (entry.items.length || undefined);
   const ok = entry.result === 'success';
   const language = entry.kind === 'language';
@@ -57,14 +62,27 @@ function Entry({ entry }: { entry: HistoryEntry }) {
         ) : (
           <p className="text-muted-foreground px-5 pt-1 pb-4 text-sm">The package had no item list.</p>
         )}
+        {onAgain && onElsewhere && (
+          <div className="flex flex-wrap gap-2 px-5 pb-4">
+            <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onAgain}>
+              Run again
+            </Button>
+            <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onElsewhere}>
+              Send to another environment
+            </Button>
+          </div>
+        )}
       </details>
     </li>
   );
 }
 
 /** What was moved into each environment: pick one, and its recorded runs are listed newest first. */
-export function HistoryView({ client, envs, onHome }: Props) {
-  const [envId, setEnvId] = useState(envs[0]?.id);
+export function HistoryView({ client, envs, onHome, onOpen, initialEnvId, onEnvChange }: Props) {
+  const [envId, setEnvId] = useState(envs.some((e) => e.id === initialEnvId) ? initialEnvId : envs[0]?.id);
+  useEffect(() => {
+    if (envId) onEnvChange?.(envId);
+  }, [envId, onEnvChange]);
   const [state, setState] = useState<State>({ entries: [], loading: true, error: null });
   const [attempt, setAttempt] = useState(0);
   const env = envs.find((e) => e.id === envId);
@@ -83,6 +101,18 @@ export function HistoryView({ client, envs, onHome }: Props) {
   }, [client, env, attempt]);
 
   const { entries, loading, error } = state;
+  // A transfer or language copy whose list and source are known can be opened again: into this environment (Run
+  // again, on Content) or with no target yet (Send to another environment, on Route). Entries recorded before the
+  // source id was kept find their source by name.
+  const opener = (e: HistoryEntry) => {
+    const src = envs.find((x) => (e.sourceId ? x.id === e.sourceId : x.name === e.source));
+    if (!onOpen || !env || e.kind === 'install' || !src || !e.items.length) return {};
+    const start = { sourceId: src.id, trees: e.items, language: e.language };
+    return {
+      onAgain: () => onOpen({ ...start, targetIds: [env.id], step: 1 }),
+      onElsewhere: () => onOpen({ ...start, targetIds: [], step: 0 }),
+    };
+  };
   const count = entries.length === 1 ? '1 run' : `${entries.length} runs`;
 
   return (
@@ -128,7 +158,7 @@ export function HistoryView({ client, envs, onHome }: Props) {
               ) : (
                 <ul aria-label={`Runs into ${env.name}`} className="m-0 list-none divide-y p-0">
                   {entries.map((e) => (
-                    <Entry key={e.id} entry={e} />
+                    <Entry key={e.id} entry={e} {...opener(e)} />
                   ))}
                 </ul>
               )}
