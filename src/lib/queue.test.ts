@@ -226,12 +226,75 @@ describe('queue', () => {
       expect(note).toBe('Loaded 1 item from Project.module.json. Skipped 6 (ignored, not in master or not valid).');
     });
 
-    it('does not support rules: loads the whole path and says how many had them', () => {
+    it('keeps a tree whose ignored rule it cannot leave out, naming the ignored paths', () => {
       const rules = [{ path: 'Sub', scope: 'Ignored' }];
       const { trees, note } = load({ name: 'a', path: '/a', rules }, { name: 'b', path: '/b', rules }, { name: 'c', path: '/c', rules: [] }, { name: 'd', path: '/d' });
-      expect(trees.map((t) => t.itemPath)).toEqual(['/a', '/b', '/c', '/d']);
-      expect(note).toBe('Loaded 4 items from Project.module.json. 2 had rules, so their whole trees were added.');
-      expect(load({ name: 'a', path: '/a', rules }).note).toBe('Loaded 1 item from Project.module.json. 1 had rules, so its whole tree was added.');
+      expect(trees).toEqual(['/a', '/b', '/c', '/d'].map(newTree));
+      expect(note).toBe(
+        "Loaded 4 items from Project.module.json. Rules ignore /a/Sub, /b/Sub, but they are inside a tree that is added (the API can't leave part of a tree out): narrow the rows that bring them before you transfer.",
+      );
+    });
+
+    it("applies Sitecore's documented example: first match wins, * ignores the rest", () => {
+      const { trees, note } = load({
+        name: 'content',
+        path: '/sitecore/content/home',
+        rules: [
+          { path: '/products/legacy', scope: 'ignored' },
+          { path: '/products', scope: 'ItemAndDescendants', allowedPushOperations: 'createUpdateAndDelete' },
+          { path: '*', scope: 'ignored' },
+        ],
+      });
+      expect(trees).toEqual([
+        // Only so /products has a parent: kept as it is on the target.
+        { itemPath: '/sitecore/content/home', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
+        newTree('/sitecore/content/home/products'),
+      ]);
+      expect(note).toBe(
+        "Loaded 2 items from Project.module.json. Rules ignore /sitecore/content/home/products/legacy, but it is inside a tree that is added (the API can't leave part of a tree out): narrow the row that brings it before you transfer.",
+      );
+    });
+
+    it('gives a rule its own scope and merge, inheriting the include push operations when it names none', () => {
+      const { trees, note } = load(
+        { name: 'a', path: '/a', rules: [{ path: 'Settings', scope: 'ItemAndChildren', allowedPushOperations: 'CreateOnly' }] },
+        { name: 'b', path: '/b', allowedPushOperations: 'CreateAndUpdate', rules: [{ path: 'x', scope: 'SingleItem' }, { path: '*', scope: 'Ignored' }] },
+      );
+      expect(trees).toEqual([
+        newTree('/a'),
+        { itemPath: '/a/Settings', scope: 'ItemAndChildren', mergeStrategy: 'KeepExistingItem' },
+        { itemPath: '/b', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
+        { itemPath: '/b/x', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
+      ]);
+      expect(note).toBe("Loaded 4 items from Project.module.json. 1 rule sits inside another row's tree, which sends its items too.");
+    });
+
+    it('leaves out an ignored path the row does not reach, and takes a /sitecore rule path as it is', () => {
+      const { trees, note } = load({
+        name: 'a',
+        path: '/sitecore/a',
+        scope: 'ItemAndChildren',
+        rules: [{ path: 'x/y', scope: 'Ignored' }, { path: '/sitecore/a/x/y/z', scope: 'SingleItem' }, { path: '/sitecore/a/k/', scope: 'SingleItem' }],
+      });
+      expect(trees).toEqual([
+        { itemPath: '/sitecore/a', scope: 'ItemAndChildren', mergeStrategy: 'OverrideExistingItem' },
+        { itemPath: '/sitecore/a/k', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
+      ]);
+      // x/y/z is under the earlier ignored x/y, which matches it first.
+      expect(note).toBe("Loaded 2 items from Project.module.json. Skipped 1 rule (not valid, or an earlier rule matches first). 1 rule sits inside another row's tree, which sends its items too.");
+    });
+
+    it('skips invalid rules and rules after *, and adds nothing for an include whose rules ignore everything', () => {
+      const { trees, note } = load(
+        { name: 'a', path: '/a', rules: [{ path: 'p', scope: 'DescendantsOnly' }, { scope: 'SingleItem' }, { path: 'q', scope: 'SingleItem', allowedPushOperations: 'Nope' }, { path: '*', scope: 'Ignored' }, { path: 'w', scope: 'SingleItem' }] },
+        { name: 'b', path: '/b', scope: 'DescendantsOnly', rules: [{ path: 'k', scope: 'SingleItem' }, { path: '*', scope: 'Ignored' }] },
+        { name: 'c', path: '/c' },
+      );
+      // /b is descendants only, so it isn't added as k's parent.
+      expect(trees).toEqual([{ itemPath: '/b/k', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }, newTree('/c')]);
+      expect(note).toBe(
+        'Loaded 2 items from Project.module.json. Skipped 4 rules (not valid, or an earlier rule matches first). 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
+      );
     });
 
     it('names everything it skipped or approximated in one line', () => {
@@ -241,7 +304,7 @@ describe('queue', () => {
         { name: 'c', path: '/c', scope: 'Ignored' },
       );
       expect(note).toBe(
-        "Loaded 2 items from Project.module.json. Skipped 1 (ignored, not in master or not valid). 1 had rules, so its whole tree was added. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.",
+        "Loaded 2 items from Project.module.json. Skipped 1 (ignored, not in master or not valid). Rules ignore /a/x, but it is inside a tree that is added (the API can't leave part of a tree out): narrow the row that brings it before you transfer. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.",
       );
     });
 
