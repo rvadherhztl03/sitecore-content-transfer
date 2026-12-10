@@ -1,7 +1,7 @@
 // @vitest-environment node
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it, vi } from 'vitest';
-import { HISTORY_PATH, addEntry, historyName, loadHistory, withHistory, type HistoryEntry } from '@/lib/history';
+import { HISTORY_PATH, addEntry, deleteJsonItem, historyName, lastTransferFrom, listJsonItems, loadHistory, withHistory, type HistoryEntry } from '@/lib/history';
 import type { RunCallbacks } from '@/lib/transfer';
 import { fakeClient } from '@/test/fakeClient';
 import { entriesIn, historyReply, historyStore } from '@/test/fakeHistory';
@@ -108,6 +108,39 @@ describe('loadHistory', () => {
   });
 });
 
+describe('listJsonItems and deleteJsonItem', () => {
+  it('lists each item with its ID, and deletes one by ID', async () => {
+    const store = historyStore('ctx-qa');
+    const { client, calls } = fakeClient({ [GQL]: historyReply(store) });
+    await addEntry(client, QA, entry({ id: 'one111' }));
+    const [item] = await listJsonItems<HistoryEntry>(client, QA, HISTORY_PATH, () => true);
+    expect(item).toEqual({ ...entry({ id: 'one111' }), itemId: expect.any(String) });
+    await deleteJsonItem(client, QA, item.itemId);
+    expect(calls.at(-1)!.params.body.query).toContain(`deleteItem(input: { itemId: "${item.itemId}", permanently: false })`);
+    expect(await loadHistory(client, QA)).toEqual([]);
+  });
+
+  it('fails when the item wasn\'t deleted', async () => {
+    const { client } = fakeClient({ [GQL]: historyReply(historyStore('ctx-qa')) });
+    await expect(deleteJsonItem(client, QA, 'nope')).rejects.toThrow("The item wasn't deleted.");
+  });
+});
+
+describe('lastTransferFrom', () => {
+  it('finds the newest successful full transfer from the source, by id or, for older entries, by name', () => {
+    const list = [
+      entry({ id: 'lang', kind: 'language', sourceId: 'd' }),
+      entry({ id: 'fail', result: 'fail', sourceId: 'd' }),
+      entry({ id: 'other', sourceId: 'x', source: 'Dev' }),
+      entry({ id: 'ok', sourceId: 'd' }),
+      entry({ id: 'older' }),
+    ];
+    expect(lastTransferFrom(list, DEV)?.id).toBe('ok');
+    expect(lastTransferFrom(list.slice(4), DEV)?.id).toBe('older');
+    expect(lastTransferFrom(list, PROD)).toBeUndefined();
+  });
+});
+
 describe('withHistory', () => {
   // A transfer to QA then Prod: QA imports at step 2, Prod at step 5. `upTo` is the last step that starts.
   const fakeRun = (upTo: number, ok = upTo >= 5) => async (cb: RunCallbacks) => {
@@ -124,7 +157,7 @@ describe('withHistory', () => {
     expect(await withHistory(client, record, fakeRun(6))(cb, new AbortController().signal)).toBe(true);
     await vi.waitFor(() => expect(entriesIn(store, 'ctx-prod')).toHaveLength(1));
     const [qa] = entriesIn(store, 'ctx-qa');
-    expect(qa).toEqual({ ...qa, kind: 'transfer', by: 'Jane Doe', source: 'Dev', target: 'QA', items: [HOME], result: 'success', itemCount: 7 });
+    expect(qa).toEqual({ ...qa, kind: 'transfer', by: 'Jane Doe', source: 'Dev', sourceId: 'd', target: 'QA', items: [HOME], result: 'success', itemCount: 7 });
     expect(qa.tookMs).toBeGreaterThanOrEqual(0);
     expect(entriesIn(store, 'ctx-prod')[0]).toEqual({ ...qa, target: 'Prod' });
     // The callbacks still reach the run.

@@ -1,9 +1,11 @@
+import { localDate } from '@/components/transfer/download';
 import { ChangesToggle, FieldDiff } from '@/components/transfer/FieldDiff';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { COMPARE_LIMIT, changedSince, compareTrees, rowsFor, startOfDay, type CompareItem, type CompareStatus } from '@/lib/compare';
+import { lastTransferFrom, loadHistory, type HistoryEntry } from '@/lib/history';
 import type { Env, SdkClient } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 import { cn } from '@/lib/utils';
@@ -47,6 +49,24 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
   const [since, setSince] = useState('');
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [added, setAdded] = useState<number | null>(null);
+  // The last successful transfer from this source into the target, from the target's history: Changed since starts
+  // on its day. History that can't be read leaves the date empty.
+  const [last, setLast] = useState<HistoryEntry>();
+  useEffect(() => {
+    let alive = true;
+    loadHistory(client, target).then(
+      (entries) => {
+        const e = lastTransferFrom(entries, source);
+        if (!alive || !e) return;
+        setLast(e);
+        setSince((s) => s || localDate(new Date(e.at)));
+      },
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, source, target]);
   // The changed items whose field diff is open.
   const [opened, setOpened] = useState<Set<string>>(new Set());
   // The comparison in progress; a result from any other (stopped or replaced) one is ignored.
@@ -134,6 +154,14 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
       </div>
 
       <div className="flex flex-col gap-3 p-3">
+        {last && since === localDate(new Date(last.at)) && (
+          <p role="status" className="text-muted-foreground flex flex-wrap items-center gap-x-1 px-1 text-sm">
+            {`Since your last transfer to ${target.name} on ${new Date(last.at).toLocaleDateString()} ·`}
+            <Button type="button" variant="link" size="xs" className="pointer-coarse:h-11" onClick={() => setSince('')}>
+              Clear
+            </Button>
+          </p>
+        )}
         {state.status === 'idle' && (
           <p className="text-muted-foreground px-1 py-2 text-sm">{`Compare a section to see what's new, changed or only on ${target.name}.`}</p>
         )}

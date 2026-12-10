@@ -3,7 +3,11 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { App } from '@/components/transfer/App';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
-import { historyReply, historyStore } from '@/test/fakeHistory';
+import { addEntry } from '@/lib/history';
+import { saveTransfer, type SavedTransfer } from '@/lib/saved';
+import { saveDraft } from '@/lib/urlState';
+import { historyReply, historyStore, isHistory, type HistoryStore } from '@/test/fakeHistory';
+import { waitFor } from '@testing-library/react';
 
 const ONE_ENV = 'Grant this app access to another environment in Cloud Portal to transfer between environments.';
 const MISSING = 'Missing an environment? Grant this app access to it in Cloud Portal, then reopen the app.';
@@ -149,5 +153,138 @@ describe('App', () => {
     expect(await screen.findByText('3 environments connected')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Start a transfer' })).toBeEnabled();
+  });
+
+  describe('workflow', () => {
+    const DEV = { id: 'dev', name: 'Acme · Development', contextId: 'ctx-dev' };
+    const QA = { id: 'qa', name: 'Acme · QA', contextId: 'ctx-qa' };
+    const HOME = { itemPath: '/sitecore/content/Home', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' } as const;
+    const content = () => screen.findByRole('heading', { name: 'What should be copied?' });
+    const queued = () => screen.getByRole('heading', { name: /^Selected/ });
+
+    // History and saved-transfer queries from the store; any other query (the content tree) finds nothing.
+    function boot(store: HistoryStore, urlState?: Handler) {
+      const gql = (p: any): FakeReply => (isHistory(p) ? historyReply(store)(p) : { data: { data: { item: null } } });
+      const handlers: Record<string, Handler> = { 'application.context': () => context(3), 'xmc.authoring.graphql': gql };
+      if (urlState) handlers['application.urlState'] = urlState;
+      const { client, calls } = fakeClient(handlers);
+      render(<App client={client} />);
+      return { calls, seed: fakeClient({ 'xmc.authoring.graphql': gql }).client };
+    }
+    const saved = (over: Partial<SavedTransfer> = {}): SavedTransfer => ({
+      id: 'abc123',
+      name: 'Weekly news',
+      at: '2026-12-01T10:00:00.000Z',
+      sourceId: 'dev',
+      sourceName: DEV.name,
+      targetIds: ['qa', 'gone'],
+      targetNames: [QA.name, 'Gone'],
+      trees: [HOME],
+      ...over,
+    });
+
+    it('lists the transfers saved on an environment when asked, opens one on Content, and deletes one after asking', async () => {
+      const store = historyStore('ctx-dev');
+      const { seed } = boot(store);
+      await saveTransfer(seed, DEV, saved());
+      await saveTransfer(seed, DEV, saved({ id: 'def456', name: 'Old one', at: '2026-11-01T10:00:00.000Z' }));
+      await start();
+      click('Show saved transfers');
+      const list = within(await screen.findByRole('list', { name: `Saved on ${DEV.name}` }));
+      expect(list.getAllByRole('listitem').map((li) => li.querySelector('span span')!.textContent)).toEqual(['Weekly news', 'Old one']);
+      expect(list.getAllByText(/Acme · Development → Acme · QA and Gone · 1 item · saved/)).toHaveLength(2);
+      click('Delete Old one');
+      expect(screen.getByText('Delete “Old one”?')).toBeInTheDocument();
+      click('Keep');
+      click('Delete Old one');
+      click(/^Delete$/);
+      await waitFor(() => expect(screen.queryByText('Old one')).not.toBeInTheDocument());
+      click('Open Weekly news');
+      await content();
+      expect(queued()).toHaveTextContent('Selected 1');
+      expect(screen.getByText(HOME.itemPath)).toBeInTheDocument();
+      // The target this app no longer reaches is dropped.
+      expect(within(screen.getByRole('radiogroup', { name: 'Pick items by' })).getAllByRole('radio').map((r) => r.textContent)).toEqual(['Browse', 'Compare with Acme · QA']);
+    });
+
+    it('Save as transfer… on Content saves the route and list on the source', async () => {
+      const store = historyStore('ctx-dev');
+      boot(store);
+      await start();
+      click('Start a transfer');
+      click(await screen.findByRole('button', { name: 'Continue' }).then((b) => b.textContent!));
+      await content();
+      fireEvent.change(screen.getByLabelText('Add by path'), { target: { value: HOME.itemPath } });
+      click('Add');
+      click('Save as transfer…');
+      fireEvent.change(screen.getByLabelText('Transfer name'), { target: { value: 'Home only' } });
+      click('Save');
+      expect(await screen.findByText(/Saved “Home only”/)).toBeInTheDocument();
+      const [item] = Object.entries(store['ctx-dev']).filter(([p]) => p.includes('/Content Transfer/Saved/'));
+      expect(JSON.parse(item[1].value!)).toMatchObject({ name: 'Home only', sourceId: 'dev', targetIds: ['qa'], trees: [{ itemPath: HOME.itemPath }], backup: true, publish: false });
+    });
+
+    it('Run again on a history entry opens the transfer on Content with its list', async () => {
+      const store = historyStore('ctx-dev');
+      const { seed } = boot(store);
+      await addEntry(seed, DEV, { id: 'run111', kind: 'transfer', at: '2026-12-01T10:00:00.000Z', source: QA.name, sourceId: 'qa', target: DEV.name, items: [HOME], result: 'success' });
+      await start();
+      click('View history');
+      click(await screen.findByRole('button', { name: 'Run again' }).then((b) => b.textContent!));
+      await content();
+      expect(screen.getByText(HOME.itemPath)).toBeInTheDocument();
+      expect(screen.getByText(`Tick items in ${QA.name}, or paste a path. Each item can bring everything under it.`)).toBeInTheDocument();
+    });
+
+    it('reopens the screen and step in the URL state, ignoring environments it no longer reaches, and saves it as the user moves', async () => {
+      const { calls } = boot(historyStore('ctx-dev'), () => ({ data: { state: { screen: 'transfer', step: 1, sourceId: 'qa', targetIds: ['gone', 'prod'] } } }));
+      await content();
+      expect(screen.getByText(/Tick items in Acme · QA/)).toBeInTheDocument();
+      const saves = () => calls.filter((c) => c.kind === 'mutate' && c.key === 'application.urlState').map((c) => c.params.state);
+      await waitFor(() => expect(saves().at(-1)).toEqual({ screen: 'transfer', step: 1, sourceId: 'qa', targetIds: ['prod'] }));
+      click('Back');
+      await waitFor(() => expect(saves().at(-1)).toEqual({ screen: 'transfer', step: 0, sourceId: 'qa', targetIds: ['prod'] }));
+      click('Cancel');
+      await start();
+      await waitFor(() => expect(saves().at(-1)).toBeNull());
+    });
+
+    it('reopens Transfer history on the saved environment', async () => {
+      boot(historyStore('ctx-dev', 'ctx-qa'), () => ({ data: { state: { screen: 'history', envId: 'qa' } } }));
+      expect(await screen.findByText('No runs recorded in Acme · QA yet.')).toBeInTheDocument();
+    });
+
+    it('restores the unsent list kept for the source, with a notice; Discard empties it', async () => {
+      saveDraft('dev', [HOME]);
+      boot(historyStore('ctx-dev'));
+      await start();
+      click('Start a transfer');
+      click(await screen.findByRole('button', { name: 'Continue' }).then((b) => b.textContent!));
+      await content();
+      expect(screen.getByText('Restored your unsent list (1 item) ·')).toBeInTheDocument();
+      expect(queued()).toHaveTextContent('Selected 1');
+      click('Discard');
+      expect(queued()).toHaveTextContent('Selected 0');
+      expect(screen.queryByText(/Restored your unsent list/)).not.toBeInTheDocument();
+      expect(localStorage.getItem('content-transfer:draft:dev')).toBeNull();
+      fireEvent.change(screen.getByLabelText('Add by path'), { target: { value: '/sitecore/content/About' } });
+      click('Add');
+      expect(JSON.parse(localStorage.getItem('content-transfer:draft:dev')!)).toEqual([expect.objectContaining({ itemPath: '/sitecore/content/About' })]);
+    });
+
+    it('maps Package Designer options for people coming from it', async () => {
+      setup();
+      await start();
+      fireEvent.click(screen.getByText('Coming from Package Designer?'));
+      const rows = within(screen.getByRole('table')).getAllByRole('row').map((r) => r.textContent);
+      expect(rows).toEqual([
+        'Package DesignerThis app',
+        'Add ItemThis item',
+        'Add with Subitems+ Everything below',
+        'OverwriteReplace this item only',
+        'Merge (the entire tree)Replace it and everything below',
+        "SkipKeep what's there",
+      ]);
+    });
   });
 });

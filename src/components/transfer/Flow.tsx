@@ -21,6 +21,8 @@ import { languageSteps, runLanguageCopy, type LanguageResult } from '@/lib/langu
 import { mergeTrees, newTree } from '@/lib/queue';
 import type { Env, SdkClient } from '@/lib/sdk';
 import { readPackage } from '@/lib/package';
+import { saveTransfer } from '@/lib/saved';
+import { readDraft, saveDraft } from '@/lib/urlState';
 import { buildReport } from '@/lib/report';
 import {
   DATABASE,
@@ -40,7 +42,11 @@ import { mdiArrowRight, mdiSwapHorizontal } from '@mdi/js';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 type Mode = 'transfer' | 'export';
-type Props = { client: SdkClient; mode: Mode; envs: Env[]; onHome(): void };
+/** Where a flow opens, from a saved transfer, a history entry or the URL state. Unknown environment ids count as unpicked. */
+export type FlowStart = { step?: number; sourceId?: string; targetIds?: string[]; trees?: DataTree[]; language?: string; backup?: boolean; publish?: boolean };
+/** The step and route, as the user moves; null once a run has ended. */
+export type FlowState = { step: number; sourceId?: string; targetIds: string[] };
+type Props = { client: SdkClient; mode: Mode; envs: Env[]; onHome(): void; initial?: FlowStart; onState?(state: FlowState | null): void };
 
 const PUBLISH_STEP = 'Publish to Experience Edge';
 
@@ -68,13 +74,16 @@ const mergeResults = (before: LanguageResult[], retry: LanguageResult[]): Langua
   });
 
 /** The transfer and export flow: Route ▸ Content ▸ Review ▸ Run. Owns the route, the queue and the run. */
-export function Flow({ client, mode, envs, onHome }: Props) {
+export function Flow({ client, mode, envs, onHome, initial, onState }: Props) {
   const transfer = mode === 'transfer';
-  const [step, setStep] = useState(0);
-  const [sourceId, setSourceId] = useState<string | undefined>(envs[0]?.id);
+  const [step, setStep] = useState(initial?.step ?? 0);
+  const [sourceId, setSourceId] = useState<string | undefined>(initial?.sourceId ?? envs[0]?.id);
   // The targets, in the order picked: a transfer writes to each in turn.
-  const [targetIds, setTargetIds] = useState<string[]>(envs[1] ? [envs[1].id] : []);
-  const [trees, setTrees] = useState<DataTree[]>([]);
+  const [targetIds, setTargetIds] = useState<string[]>(initial?.targetIds ?? (envs[1] ? [envs[1].id] : []));
+  // Without a list to open, the unsent list this browser kept for the source comes back, with a notice.
+  const [draft] = useState(() => (initial?.trees ? [] : readDraft(initial?.sourceId ?? envs[0]?.id)));
+  const [trees, setTrees] = useState<DataTree[]>(initial?.trees ?? draft);
+  const [restored, setRestored] = useState(draft.length);
   // The Content step's left panel (transfer only): the tree (`browse`), or a comparison with one target (its id), each
   // opened on first use and kept while switching.
   const [view, setView] = useState('browse');
@@ -88,7 +97,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
   const [zip, setZip] = useState<{ blob: Blob; name: string }>();
   // "Back up <targets> first" (on by default), the backups the current transfer made (in target order) and where its
   // steps sit (see transferSteps).
-  const [backupOn, setBackupOn] = useState(true);
+  const [backupOn, setBackupOn] = useState(initial?.backup ?? true);
   const [backupZips, setBackupZips] = useState<{ target: Env; blob: Blob; name: string }[]>([]);
   // Per target of the run: the step that starts writing to it (its import, or a language copy's write) and the step
   // whose finishing means it got everything (Verify, or the write).
@@ -99,13 +108,13 @@ export function Flow({ client, mode, envs, onHome }: Props) {
   const [restorable, setRestorable] = useState<string[]>([]);
   // "Publish to Experience Edge when done" (off by default), and whether the current transfer publishes: a restore then
   // publishes too, so the live site goes back as well.
-  const [publishOn, setPublishOn] = useState(false);
+  const [publishOn, setPublishOn] = useState(initial?.publish ?? false);
   const [withPublish, setWithPublish] = useState(false);
   // The pre-flight results the current run started with, for its report: the check only runs on Review.
   const [ranChecks, setRanChecks] = useState<Record<string, Preflight>>();
   // "What to copy" (transfer only). With one language: the language the run copies, the plan Review showed, what it
   // did on each target, and the targets earlier runs of it wrote to (before a Try again that copies only what failed).
-  const [copy, setCopy] = useState<Copy>({ kind: 'everything' });
+  const [copy, setCopy] = useState<Copy>(initial?.language ? { kind: 'language', language: initial.language } : { kind: 'everything' });
   const [ranLanguage, setRanLanguage] = useState<CopyLanguage>();
   const [ranPlans, setRanPlans] = useState<Record<string, TargetPlan>>();
   const [languageResults, setLanguageResults] = useState<LanguageResult[]>();
@@ -164,6 +173,18 @@ export function Flow({ client, mode, envs, onHome }: Props) {
     if (!run) page.current?.querySelector<HTMLElement>('main h1')?.focus();
   }, [current, run]);
 
+  // The list is kept as the source's draft until it's sent.
+  useEffect(() => saveDraft(sourceId, trees), [sourceId, trees]);
+  // The route and step go to the URL state; a run that ended clears it, and a successful one its draft too.
+  const ended = run?.result;
+  const ranFrom = run?.source?.id;
+  const hasRun = !!run;
+  useEffect(() => {
+    if (ended === 'success' && restoringId === undefined) saveDraft(ranFrom, []);
+    if (ended) onState?.(null);
+    else if (!hasRun) onState?.({ step: current, sourceId, targetIds });
+  }, [ended, ranFrom, restoringId, hasRun, current, sourceId, targetIds, onState]);
+
   const go = (i: number) => {
     runner.reset();
     setRestoringId(undefined);
@@ -173,8 +194,10 @@ export function Flow({ client, mode, envs, onHome }: Props) {
   const changeSource = (id?: string) => {
     if (id === sourceId) return;
     setSourceId(id);
-    // The queued paths may not exist on another source, nor the language.
-    setTrees([]);
+    // The queued paths may not exist on another source, nor the language; that source's own draft comes back.
+    const kept = readDraft(id);
+    setTrees(kept);
+    setRestored(kept.length);
     setCopy((c) => (c.kind === 'language' ? { kind: 'language', language: '' } : c));
   };
   // Only offered with one target.
@@ -557,8 +580,47 @@ export function Flow({ client, mode, envs, onHome }: Props) {
                   </div>
                 ))}
             </div>
-            <div className="flex min-w-0 flex-[1_1_440px] flex-col">
-              <SelectionQueue trees={trees} onChange={setTrees} languageMode={!!copyLang} />
+            <div className="flex min-w-0 flex-[1_1_440px] flex-col gap-3">
+              {restored > 0 && trees.length > 0 && (
+                <p role="status" className="text-muted-foreground flex flex-wrap items-center gap-x-1 text-sm">
+                  {`Restored your unsent list (${restored} ${restored === 1 ? 'item' : 'items'}) ·`}
+                  <Button
+                    type="button"
+                    variant="link"
+                    size="xs"
+                    className="pointer-coarse:h-11"
+                    onClick={() => {
+                      setTrees([]);
+                      setRestored(0);
+                    }}
+                  >
+                    Discard
+                  </Button>
+                </p>
+              )}
+              <SelectionQueue
+                trees={trees}
+                onChange={setTrees}
+                languageMode={!!copyLang}
+                onSaveAs={
+                  transfer
+                    ? (name) =>
+                        saveTransfer(client, source!, {
+                          id: crypto.randomUUID().replace(/-/g, ''),
+                          name,
+                          at: new Date().toISOString(),
+                          sourceId: source!.id,
+                          sourceName: source!.name,
+                          targetIds: targets.map((t) => t.id),
+                          targetNames: targets.map((t) => t.name),
+                          trees,
+                          language: copyLang?.code,
+                          backup: backupOn,
+                          publish: publishOn,
+                        })
+                    : undefined
+                }
+              />
             </div>
           </div>
         </main>

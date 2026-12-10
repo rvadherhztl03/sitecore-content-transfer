@@ -3,7 +3,9 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { describe, expect, it, vi } from 'vitest';
 import { CompareView } from '@/components/transfer/CompareView';
 import type { Env } from '@/lib/sdk';
+import { addEntry, type HistoryEntry } from '@/lib/history';
 import { compareReply, fakeClient, fieldDiffReply, isFieldDiff, type CompareFake, type FakeReply } from '@/test/fakeClient';
+import { historyReply, historyStore, isHistory } from '@/test/fakeHistory';
 
 const DEV: Env = { id: 'd', name: 'Acme · Dev', contextId: 'ctx-dev' };
 const QA: Env = { id: 'q', name: 'Acme · QA', contextId: 'ctx-qa' };
@@ -284,7 +286,67 @@ describe('CompareView', () => {
     const { calls } = setup();
     fireEvent.change(screen.getByLabelText('Compare from'), { target: { value: `${R}/Home` } });
     fireEvent.keyDown(screen.getByLabelText('Compare from'), { key: 'Enter' });
-    await waitFor(() => expect(calls.length).toBeGreaterThan(0));
-    expect((calls[0] as any).params.body.query).toContain(`"${R}/Home"`);
+    const walk = () => calls.filter((c) => !isHistory(c.params));
+    await waitFor(() => expect(walk().length).toBeGreaterThan(0));
+    expect((walk()[0] as any).params.body.query).toContain(`"${R}/Home"`);
+  });
+
+  describe('since the last transfer', () => {
+    const run = (over: Partial<HistoryEntry>): HistoryEntry => ({
+      id: 'run000000',
+      kind: 'transfer',
+      at: '2026-10-10T12:00:00.000Z',
+      source: DEV.name,
+      sourceId: DEV.id,
+      target: QA.name,
+      items: [],
+      result: 'success',
+      ...over,
+    });
+    async function withHistory(...entries: HistoryEntry[]) {
+      const store = historyStore('ctx-qa');
+      const { client: seed } = fakeClient({ [GQL]: historyReply(store) });
+      for (const e of entries) await addEntry(seed, QA, e);
+      const history = historyReply(store);
+      const walk = compareReply({ 'ctx-dev': SOURCE, 'ctx-qa': TARGET });
+      return setup({ gql: (p) => (isHistory(p) ? history(p) : walk(p)) });
+    }
+    const day = (iso: string) => {
+      const d = new Date(iso);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
+    it('starts Changed since on the day of the last successful transfer from this source, and Clear empties it', async () => {
+      // A failed run, another source's and a language copy don't count; the newest successful one does.
+      await withHistory(
+        run({ id: 'old000000', at: '2026-10-05T12:00:00.000Z' }),
+        run({ id: 'new000000' }),
+        run({ id: 'fail00000', at: '2026-10-12T12:00:00.000Z', result: 'fail' }),
+        run({ id: 'other0000', at: '2026-10-13T12:00:00.000Z', sourceId: 'x', source: 'Other' }),
+        run({ id: 'lang00000', at: '2026-10-14T12:00:00.000Z', kind: 'language', language: 'de' }),
+      );
+      const note = await screen.findByText(`Since your last transfer to ${QA.name} on ${new Date('2026-10-10T12:00:00.000Z').toLocaleDateString()} ·`);
+      expect(note).toBeInTheDocument();
+      compare();
+      await screen.findByRole('list', { name: 'Differences' });
+      expect(screen.getByLabelText('Changed since')).toHaveValue(day('2026-10-10T12:00:00.000Z'));
+      // Only Data was updated on the source since then.
+      expect(rows()).toEqual([`Data${R}/DataShow changesChanged · newer on Acme · Dev`]);
+      fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+      expect(screen.getByLabelText('Changed since')).toHaveValue('');
+      expect(screen.queryByText(/Since your last transfer/)).not.toBeInTheDocument();
+      expect(rows()).toHaveLength(5);
+    });
+
+    it('matches entries recorded before the source id by the source name', async () => {
+      await withHistory(run({ sourceId: undefined }));
+      expect(await screen.findByText(/Since your last transfer to Acme · QA/)).toBeInTheDocument();
+    });
+
+    it('leaves the date empty without a matching run', async () => {
+      await withHistory(run({ result: 'fail' }));
+      await waitFor(() => expect(screen.getByText(/Compare a section/)).toBeInTheDocument());
+      expect(screen.queryByText(/Since your last transfer/)).not.toBeInTheDocument();
+    });
   });
 });
