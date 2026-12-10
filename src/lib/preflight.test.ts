@@ -43,7 +43,13 @@ describe('parentsOf', () => {
 describe('runPreflight', () => {
   it('reports the same item with all its parents on the target as fine', async () => {
     const { checks } = await check([tree(HOME)], { [ACME]: { id: 'a' }, [HOME]: { id: 'h' } }, { [ACME]: { id: 'a' }, [HOME]: { id: 'h' } });
-    expect(checks.get(HOME)).toEqual({ itemPath: HOME, ...OK });
+    expect(checks.get(HOME)).toEqual({ itemPath: HOME, ...OK, targetId: 'h' });
+  });
+
+  it("keeps the target item's ID and __Revision for the drift check at Start", async () => {
+    const { checks, calls } = await check([tree(HOME)], { [ACME]: { id: 'a' }, [HOME]: { id: 'h' } }, { [ACME]: { id: 'a' }, [HOME]: { id: 'h', rev: 'r1' } });
+    expect(checks.get(HOME)).toMatchObject({ targetId: 'h', targetRevision: 'r1' });
+    expect(calls[0].params.body.query).toContain('field(name: "__Revision")');
   });
 
   it('compares IDs ignoring braces, dashes and case', async () => {
@@ -60,7 +66,7 @@ describe('runPreflight', () => {
 
   it('reports a different item at the same path, and a parent with a different ID', async () => {
     const { checks } = await check([tree(HOME)], { [ACME]: { id: 'a' }, [HOME]: { id: 'h' } }, { [ACME]: { id: 'other-a' }, [HOME]: { id: 'other-h' } });
-    expect(checks.get(HOME)).toEqual({ itemPath: HOME, ...OK, onTarget: 'other', otherParents: [ACME] });
+    expect(checks.get(HOME)).toEqual({ itemPath: HOME, ...OK, onTarget: 'other', otherParents: [ACME], targetId: 'other-h' });
   });
 
   it('reports an item missing on the source, and checks nothing else for it', async () => {
