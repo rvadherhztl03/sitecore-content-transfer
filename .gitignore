@@ -42,3 +42,6 @@ next-env.d.ts
 
 # IDEs
 .vscode
+# research output
+/research_notes/
+/reports/
