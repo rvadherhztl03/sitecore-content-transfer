@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
 import type { DataTree, RunCallbacks, StepStatus } from '@/lib/transfer';
 
@@ -7,6 +8,8 @@ import type { DataTree, RunCallbacks, StepStatus } from '@/lib/transfer';
  */
 export type HistoryEntry = {
   id: string;
+  /** The source environment's id, recorded since Run again; older entries only have its name. */
+  sourceId?: string;
   kind: 'transfer' | 'install' | 'language';
   language?: string;
   /** When the run started, as an ISO date. */
@@ -21,7 +24,7 @@ export type HistoryEntry = {
 };
 
 const MODULES = '/sitecore/system/Modules';
-const APP = `${MODULES}/Content Transfer`;
+export const APP = `${MODULES}/Content Transfer`;
 /** Where each target keeps its history: one item per run, the entry as JSON in its `__Long description`. */
 export const HISTORY_PATH = `${APP}/History`;
 // Sitecore's built-in Folder template (/sitecore/templates/Common/Folder), for the folders and the entries alike.
@@ -46,7 +49,7 @@ const FOLDERS_QUERY = `query HistoryFolder($m: String!, $c: String!, $h: String!
 
 const LIST_QUERY = `query History($path: String!) {
   item(where: { path: $path, database: "master" }) {
-    children(first: 1000) { nodes { d: field(name: "${FIELD}") { value } } }
+    children(first: 1000) { nodes { itemId d: field(name: "${FIELD}") { value } } }
   }
 }`;
 
@@ -71,36 +74,63 @@ async function createFolder(client: SdkClient, env: Env, name: string, parent: s
   return id;
 }
 
-/** Adds `entry` to `env`'s history, creating the Content Transfer and History folders the first time. */
-export async function addEntry(client: SdkClient, env: Env, entry: HistoryEntry): Promise<void> {
-  const found = (await graphql(client, env, FOLDERS_QUERY, { m: MODULES, c: APP, h: HISTORY_PATH })) ?? {};
+/**
+ * Adds an item holding `json` under `${APP}/${folderName}` on `env`, creating the Content Transfer folder and that
+ * folder the first time. `at` names the item and sorts it: newest first.
+ */
+export async function addJsonItem(client: SdkClient, env: Env, folderName: string, id: string, at: string, json: unknown): Promise<void> {
+  const path = `${APP}/${folderName}`;
+  const found = (await graphql(client, env, FOLDERS_QUERY, { m: MODULES, c: APP, h: path })) ?? {};
   let folder: string | undefined = found.h?.itemId;
   if (!folder) {
     if (!found.m?.itemId) throw new Error(`${MODULES} wasn't found.`);
     const app = found.c?.itemId ?? (await createFolder(client, env, 'Content Transfer', found.m.itemId));
-    folder = await createFolder(client, env, 'History', app);
+    folder = await createFolder(client, env, folderName, app);
   }
-  // Children sort by __Sortorder first: a count down in minutes puts the newest run first, so the 1,000 that
-  // loadHistory reads are the latest.
-  const sortorder = -Math.floor(new Date(entry.at).getTime() / 60_000);
-  await createFolder(client, env, historyName(new Date(entry.at), entry.id), folder, JSON.stringify(entry), sortorder);
+  // Children sort by __Sortorder first: a count down in minutes puts the newest first, so the 1,000 that
+  // listJsonItems reads are the latest.
+  const sortorder = -Math.floor(new Date(at).getTime() / 60_000);
+  await createFolder(client, env, historyName(new Date(at), id), folder, JSON.stringify(json), sortorder);
 }
 
-/** `env`'s history, newest first. Entries that aren't readable are skipped; no History folder yet is no runs. */
-export async function loadHistory(client: SdkClient, env: Env): Promise<HistoryEntry[]> {
-  const data = await graphql(client, env, LIST_QUERY, { path: HISTORY_PATH });
-  // ponytail: the first 1,000 children only, newest first by __Sortorder (see addEntry); page with `after` past that.
-  const nodes: { d?: { value?: string } | null }[] = data?.item?.children?.nodes ?? [];
-  const entries = nodes.flatMap((n): HistoryEntry[] => {
+/** The JSON of each item under `path` that parses and passes `ok`, with its item ID; no folder yet is none. */
+export async function listJsonItems<T>(client: SdkClient, env: Env, path: string, ok: (v: any) => boolean): Promise<(T & { itemId: string })[]> {
+  const data = await graphql(client, env, LIST_QUERY, { path });
+  // ponytail: the first 1,000 children only, newest first by __Sortorder (see addJsonItem); page with `after` past that.
+  const nodes: { itemId: string; d?: { value?: string } | null }[] = data?.item?.children?.nodes ?? [];
+  return nodes.flatMap((n) => {
     try {
-      const e = JSON.parse(n.d?.value ?? '');
-      return typeof e?.at === 'string' && typeof e.target === 'string' && Array.isArray(e.items) ? [e] : [];
+      const v = JSON.parse(n.d?.value ?? '');
+      return ok(v) ? [{ ...v, itemId: n.itemId }] : [];
     } catch {
       return [];
     }
   });
+}
+
+/** Deletes an item by ID (to the recycle bin). */
+export async function deleteJsonItem(client: SdkClient, env: Env, itemId: string): Promise<void> {
+  const data = await graphql(client, env, `mutation DeleteHistoryItem {
+  deleteItem(input: { itemId: ${JSON.stringify(itemId)}, permanently: false }) { successful }
+}`, {});
+  if (!data?.deleteItem?.successful) throw new Error("The item wasn't deleted.");
+}
+
+/** Adds `entry` to `env`'s history, creating the Content Transfer and History folders the first time. */
+export const addEntry = (client: SdkClient, env: Env, entry: HistoryEntry) => addJsonItem(client, env, 'History', entry.id, entry.at, entry);
+
+/** `env`'s history, newest first. Entries that aren't readable are skipped; no History folder yet is no runs. */
+export async function loadHistory(client: SdkClient, env: Env): Promise<HistoryEntry[]> {
+  const entries = await listJsonItems<HistoryEntry>(client, env, HISTORY_PATH, (e) => typeof e?.at === 'string' && typeof e.target === 'string' && Array.isArray(e.items));
   return entries.sort((a, b) => b.at.localeCompare(a.at));
 }
+
+/**
+ * The newest successful transfer from `source` in `entries` (newest first). Entries recorded before the source id was
+ * kept are matched by its name.
+ */
+export const lastTransferFrom = (entries: HistoryEntry[], source: Env) =>
+  entries.find((e) => e.kind === 'transfer' && e.result === 'success' && (e.sourceId ? e.sourceId === source.id : e.source === source.name));
 
 // The signed-in user's name, or email, from the host; nothing when it doesn't say.
 async function currentUser(client: SdkClient): Promise<string | undefined> {
@@ -162,6 +192,7 @@ export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): E
         language: record.language,
         at: at.toISOString(),
         source: record.source?.name,
+        sourceId: record.source?.id,
         items: record.items,
         tookMs: Date.now() - at.getTime(),
         itemCount,
