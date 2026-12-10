@@ -336,7 +336,7 @@ export class MigrationService {
     this.log('[Step 2/6] Polling source transfer job status...', 'info');
     
     let state = 'Processing';
-    let chunksetsMetadata: any[] = [];
+    let chunksetsMetadata: ChunkSet[] = [];
     let attempts = 0;
     const maxAttempts = 450; // 450 * 4s = 30 minutes
 
