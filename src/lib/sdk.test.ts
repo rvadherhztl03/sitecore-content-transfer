@@ -130,6 +130,23 @@ describe('call', () => {
     expect(res.response?.status).toBe(200);
   });
 
+  it('passes a timeout on to the SDK only when given one', async () => {
+    const { client, calls } = fakeClient({ [START]: () => ({}) });
+    await call(client, DEV, 'mutate', START, {}, 30_000);
+    await call(client, DEV, 'mutate', START);
+    expect(calls.map((c) => c.timeoutMs)).toEqual([30_000, undefined]);
+  });
+
+  it("keeps the SDK's error code when the request got no HTTP answer", async () => {
+    const timeout = () => {
+      throw Object.assign(new Error('[client SDK] Request timed out'), { code: 'TIMEOUT' });
+    };
+    for (const kind of ['query', 'mutate'] as const) {
+      const err = await call(fakeClient({ [START]: timeout }).client, DEV, kind, START).catch((e) => e);
+      expect(err).toMatchObject({ message: '[client SDK] Request timed out', code: 'TIMEOUT', status: undefined });
+    }
+  });
+
   it('unwraps query results', async () => {
     const key = 'xmc.contentTransfer.getContentTransferStatus';
     const { client } = fakeClient({ [key]: () => ({ data: { status: 'Done' } }) });
