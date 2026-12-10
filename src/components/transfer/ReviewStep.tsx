@@ -3,13 +3,16 @@ import { EnvBadge } from '@/components/transfer/EnvironmentCards';
 import { ChangesToggle, FieldDiff } from '@/components/transfer/FieldDiff';
 import { ApiSupport, LanguageTarget, ProbeNote, type CopyLanguage } from '@/components/transfer/LanguagePlan';
 import { PageHeading } from '@/components/transfer/Layout';
-import { PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
+import { DriftNote, Note, PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { EDGE_ROOTS, outsideEdgeRoots } from '@/lib/checks';
+import type { Drift } from '@/lib/drift';
 import { Icon } from '@/lib/icon';
 import { addMissingParents, removeNotFound } from '@/lib/preflight';
 import { addRelated } from '@/lib/related';
@@ -40,6 +43,48 @@ export function ProdConfirm({ target, checked, onChange }: ProdConfirmProps) {
           />
           <span className="break-words">{`I understand this writes to ${target.name}`}</span>
         </Label>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+/**
+ * Whether Start needs the target's name typed: a production target, or a row that replaces everything below an item there
+ * (the only rule that deletes). `trees`: the rows as they write (none for a one-language copy, which deletes nothing).
+ */
+export const needsTypedConfirm = (target: Env | undefined, trees: DataTree[]): boolean =>
+  needsProdConfirm(target) || (!!target && trees.some((t) => t.mergeStrategy === 'OverrideExistingTree'));
+
+type TypedConfirmProps = { target: Env; trees: DataTree[]; onChange(confirmed: boolean): void };
+
+/** Start's guard for a production target or a deleting row: type the target's name, exactly, to confirm. */
+export function TypedConfirm({ target, trees, onChange }: TypedConfirmProps) {
+  const id = useId();
+  const [text, setText] = useState('');
+  const deletes = trees.some((t) => t.mergeStrategy === 'OverrideExistingTree');
+  return (
+    <Alert variant="danger" className="border-danger-200 items-start rounded-xl border px-4 py-3.5">
+      <AlertDescription className="gap-2.5">
+        {needsProdConfirm(target) && (
+          <strong className="font-semibold break-words">
+            {target.role === 'prod' ? `${target.name} is marked as production.` : `${target.name} looks like a production environment.`}
+          </strong>
+        )}
+        {deletes && (
+          <strong className="font-semibold break-words">{`"Replace it and everything below" deletes items on ${target.name} that the source doesn't have.`}</strong>
+        )}
+        <Label htmlFor={id} className="leading-snug break-words">{`Type ${target.name} to confirm`}</Label>
+        <Input
+          id={id}
+          value={text}
+          autoComplete="off"
+          spellCheck={false}
+          className="bg-white"
+          onChange={(e) => {
+            setText(e.target.value);
+            onChange(e.target.value.trim() === target.name);
+          }}
+        />
       </AlertDescription>
     </Alert>
   );
@@ -92,22 +137,43 @@ export function BackupChoice({ targets, available, language, ...choice }: Backup
   );
 }
 
-type PublishChoiceProps = { targets: Env[]; checked: boolean; onChange(v: boolean): void; language?: string };
+/** `trees`: the list, for the note on items outside Experience Edge's publishable roots. */
+type PublishChoiceProps = { targets: Env[]; checked: boolean; onChange(v: boolean): void; language?: string; trees?: DataTree[] };
 
-/** "Publish to Experience Edge when done": off by default, since it makes the content live. */
-export function PublishChoice({ targets, language, ...choice }: PublishChoiceProps) {
+/**
+ * "Publish to Experience Edge when done": off by default, since it makes the content live. When on, a note lists the
+ * items outside Edge's default publishable roots, which Edge leaves out unless the target's PublishableRoots add them.
+ */
+export function PublishChoice({ targets, language, trees = [], ...choice }: PublishChoiceProps) {
   const names = listOf(targets.map((t) => t.name));
   const each = targets.length > 1 ? 'each of them has' : `${names} has`;
+  const outside = choice.checked ? outsideEdgeRoots(trees) : [];
   return (
-    <Choice
-      title={language ? `Publish ${language} to Experience Edge when done` : 'Publish to Experience Edge when done'}
-      hint={
-        language
-          ? `Publishes the items this copy writes on ${names}, in ${language} only, once it finishes. Skipped items aren't published.`
-          : `Publishes the transferred items on ${names} once the import finishes, in every language ${each}. Only changed items are sent.`
-      }
-      {...choice}
-    />
+    <>
+      <Choice
+        title={language ? `Publish ${language} to Experience Edge when done` : 'Publish to Experience Edge when done'}
+        hint={
+          language
+            ? `Publishes the items this copy writes on ${names}, in ${language} only, once it finishes. Skipped items aren't published.`
+            : `Publishes the transferred items on ${names} once the import finishes, in every language ${each}. Only changed items are sent.`
+        }
+        {...choice}
+      />
+      {outside.length > 0 && (
+        <Note tone="warning" title={`${outside.length === 1 ? '1 item' : `${outside.length} items`} outside Experience Edge's publishable roots`}>
+          <span>
+            {`Experience Edge publishes only items under ${listOf(EDGE_ROOTS)} by default. These won't reach Experience Edge unless the ExperienceEdge.PublishableRoots setting on ${names} includes them:`}
+          </span>
+          <ul className="flex flex-col gap-1">
+            {outside.map((p) => (
+              <li key={p} className="font-mono text-xs [overflow-wrap:anywhere]">
+                {p}
+              </li>
+            ))}
+          </ul>
+        </Note>
+      )}
+    </>
   );
 }
 
@@ -149,7 +215,7 @@ type Props = {
   targets?: Env[];
   database: string;
   trees: DataTree[];
-  /** The ids of the production targets whose box is ticked. */
+  /** The ids of the targets whose write is confirmed (their name typed, see needsTypedConfirm). */
   prodChecked: string[];
   onProdChecked(target: Env, v: boolean): void;
   onEdit(): void;
@@ -165,10 +231,12 @@ type Props = {
   language?: CopyLanguage & { plan?: LanguagePlan };
   /** Reads field values for "Show changes" on items the transfer overwrites, and adds the languages a target lacks (transfer only). */
   client?: SdkClient;
+  /** What changed on each target (by id) since its check, found at Start: Start stays blocked until the check runs again. */
+  drift?: Record<string, Drift[]>;
 };
 
 /** What will be written, before it is: route, replace warning, production confirmation and the items. */
-export function ReviewStep({ mode, source, targets = [], database, trees, prodChecked, onProdChecked, onEdit, preflights, onTreesChange, backup, publish, client, language }: Props) {
+export function ReviewStep({ mode, source, targets = [], database, trees, prodChecked, onProdChecked, onEdit, preflights, onTreesChange, backup, publish, client, language, drift }: Props) {
   const to = mode === 'transfer' ? targets : [];
   // A language copy writes the items' versions in one language: no merge choice, nothing replaced below.
   const copy = to.length > 0 ? language : undefined;
@@ -282,11 +350,19 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
 
       {to.length > 0 && backup && <BackupChoice {...backup} language={copy?.label} />}
 
-      {to.length > 0 && publish && <PublishChoice targets={to} {...publish} language={copy?.label} />}
+      {to.length > 0 && publish && <PublishChoice targets={to} {...publish} language={copy?.label} trees={trees} />}
 
-      {to.filter(needsProdConfirm).map((t) => (
-        <ProdConfirm key={t.id} target={t} checked={prodChecked.includes(t.id)} onChange={(v) => onProdChecked(t, v)} />
-      ))}
+      {to
+        .filter((t) => needsTypedConfirm(t, copy ? [] : trees))
+        .map((t) => (
+          <TypedConfirm key={t.id} target={t} trees={copy ? [] : trees} onChange={(v) => onProdChecked(t, v)} />
+        ))}
+
+      {to.map((t) => {
+        const d = drift?.[t.id];
+        const p = preflights?.[t.id];
+        return d?.length ? <DriftNote key={t.id} target={t} drift={d} recheck={p?.status === 'done' ? p.recheck : undefined} /> : null;
+      })}
 
       <section className="overflow-hidden rounded-[14px] border bg-white">
         <div className="flex items-center justify-between gap-3 border-b px-4 py-3">

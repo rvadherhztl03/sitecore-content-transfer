@@ -19,6 +19,8 @@ import {
   type RelatedFake,
 } from '@/test/fakeClient';
 import { entriesIn, historyReply, historyStore, isHistory, type HistoryStore } from '@/test/fakeHistory';
+import { isSettings, settingsReply } from '@/test/fakeSettings';
+import { SETTINGS_PATH } from '@/lib/settings';
 
 // The language-copy engine is tested on its own; here each test gives it the answers it needs.
 vi.mock('@/lib/language', () => ({
@@ -54,13 +56,20 @@ function handlers(
   related: Record<string, RelatedFake[]> = {},
   compare: Record<string, Record<string, CompareFake>> = {},
   history: HistoryStore = historyStore(),
+  settings: Record<string, string> = {},
 ): Record<string, Handler> {
   let statusCalls = 0;
+  // Each environment's items for its settings, kept across calls so a save can be read back.
+  const stores: Record<string, Record<string, { id: string; value?: string }>> = {};
+  const settingsOf = (ctx: string) =>
+    (stores[ctx] ??= { '/sitecore/system/Modules': { id: 'm' }, ...(settings[ctx] && { [SETTINGS_PATH]: { id: 's', value: settings[ctx] } }) });
   const check: Handler = find.length === 2 ? preflightReply(find as Find) : (find as Handler);
   return {
     'host.user': () => ({ data: { id: 'u1', name: 'Jane Doe', email: 'jane@acme.com' } }),
     'xmc.authoring.graphql': (p) =>
-      isHistory(p)
+      isSettings(p)
+        ? settingsReply(settingsOf(p.query.sitecoreContextId))(p)
+        : isHistory(p)
         ? historyReply(history)(p)
         : isPreflight(p)
         ? check(p)
@@ -97,6 +106,7 @@ function setup({
   related,
   compare,
   languages,
+  settings,
 }: {
   mode?: 'transfer' | 'export';
   envs?: Env[];
@@ -106,11 +116,13 @@ function setup({
   compare?: Record<string, Record<string, CompareFake>>;
   /** Each environment's languages (`listLanguages`), by context ID; every one has only `en` without it. */
   languages?: Record<string, { name: string; englishName?: string }[]>;
+  /** Each environment's own settings item (its JSON), by context ID; none without it. */
+  settings?: Record<string, string>;
 } = {}) {
   // Every environment has /sitecore/system/Modules, where the run history goes.
   const history = historyStore('ctx-dev', 'ctx-qa', 'ctx-prod');
   const { client, calls } = fakeClient({
-    ...handlers(overrides, find, related, compare, history),
+    ...handlers(overrides, find, related, compare, history, settings),
     ...(languages && { 'xmc.sites.listLanguages': (p: any) => ({ data: languages[p.query.sitecoreContextId] ?? [{ name: 'en' }] }) }),
   });
   const onHome = vi.fn();
@@ -149,11 +161,23 @@ const creates = (calls: { key: string }[]) => ofKey(calls, 'createContentTransfe
 const ctxs = (calls: { key: string }[], k: string) => ofKey(calls, k).map((c) => c.params.query.sitecoreContextId);
 // Waits for a transfer's pre-flight check to finish, so Start runs with its result.
 const checked = () => waitFor(() => expect(screen.queryAllByText(/^Checking/)).toHaveLength(0));
+// Types a target's name into its confirmation, which a production target, or a row that replaces everything below, needs.
+const confirmWrite = (env: Env) => fireEvent.change(screen.getByRole('textbox', { name: `Type ${env.name} to confirm` }), { target: { value: env.name } });
+// Confirms the targets that ask only because a row replaces everything below them; production stays for each test to confirm.
+const confirmNonProd = () => [DEV, QA].forEach((env) => screen.queryByRole('textbox', { name: `Type ${env.name} to confirm` }) && confirmWrite(env));
+// Holds the run at its first call (creating the job) until `release`: Start first reads the target again (the drift
+// check), so the run starts a moment after the click, and without a hold it could finish before the test looks.
+function hold() {
+  let release = () => {};
+  const createContentTransfer = () => new Promise<FakeReply>((r) => (release = () => r({})));
+  return { overrides: { createContentTransfer }, release: () => release() };
+}
 async function toReview(review = 'Review transfer') {
   await toContent();
   addPath();
   click(review);
   if (review === 'Review transfer') await checked();
+  confirmNonProd();
 }
 
 describe('Flow', () => {
@@ -379,6 +403,7 @@ describe('Flow', () => {
       const [, parent, page] = screen.getAllByRole('row');
       expect(parent).toHaveTextContent(`Acme${ACME}New`);
       expect(page).toHaveTextContent(`Page${PAGE}New`);
+      confirmNonProd();
       click('Start transfer');
       await screen.findByText('Transfer complete');
       expect(ofKey(calls, 'createContentTransfer')[0].params.body.configuration.dataTrees).toEqual([
@@ -590,7 +615,7 @@ describe('Flow', () => {
       expect(screen.getByRole('columnheader', { name: 'On Acme Production' })).toBeInTheDocument();
       expect(screen.getByRole('checkbox', { name: 'Back up Acme · QA and Acme Production first' })).toBeChecked();
       expect(screen.getByRole('button', { name: 'Start transfer' })).toBeDisabled();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Start transfer');
       expect(await screen.findByText('Transfer complete')).toBeInTheDocument();
       expect(creates(calls)).toEqual(['ctx-qa', 'ctx-prod', 'ctx-dev']);
@@ -613,7 +638,7 @@ describe('Flow', () => {
       setup({ find: EVERYWHERE, overrides: { consumeFile: (p) => (p.query.sitecoreContextId === 'ctx-prod' ? { status: 500 } : {}) } });
       pickProd();
       await toReview();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Start transfer');
       expect(await screen.findByRole('heading', { level: 1, name: 'Transfer failed' })).toBeInTheDocument();
       expect(screen.getByText('Acme · QA got the content before the transfer stopped, so Try again leaves it out.')).toBeInTheDocument();
@@ -640,7 +665,7 @@ describe('Flow', () => {
       setup({ find: EVERYWHERE, overrides: { consumeFile: () => (++consumes === 3 ? { status: 500 } : {}) } });
       pickProd();
       await toReview();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Start transfer');
       await screen.findByText('Transfer complete');
       click('Restore Acme · QA');
@@ -727,14 +752,17 @@ describe('Flow', () => {
     });
 
     it('locks the step bar and hides header Cancel while running', async () => {
-      setup();
+      const run = hold();
+      setup({ overrides: run.overrides });
       await toReview();
       click('Start transfer');
+      await screen.findByText('Create job on Acme · Development');
       expect(within(stepBar()).queryAllByRole('button')).toHaveLength(0);
       expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeInTheDocument();
       expect(screen.getByText('Create job on Acme · Development')).toBeInTheDocument();
       expect(screen.getByText('Copy chunks to Acme · QA')).toBeInTheDocument();
       expect(screen.getByText('Import into master')).toBeInTheDocument();
+      run.release();
       expect(await screen.findByText('Transfer complete')).toBeInTheDocument();
     });
 
@@ -761,13 +789,16 @@ describe('Flow', () => {
     });
 
     it('keeps the run footer outside main so it stays a page landmark', async () => {
-      setup();
+      const run = hold();
+      setup({ overrides: run.overrides });
       await toReview();
       click('Start transfer');
+      await screen.findByRole('button', { name: 'Cancel transfer' });
       const footer = screen.getByRole('contentinfo');
       expect(footer.closest('main')).toBeNull();
       expect(within(footer).getByRole('button', { name: 'Cancel transfer' })).toBeInTheDocument();
       expect(screen.getByRole('main')).toContainElement(screen.getByRole('heading', { level: 1, name: 'Copying content to Acme · QA' }));
+      run.release();
       expect(await screen.findByText('Transfer complete')).toBeInTheDocument();
     });
 
@@ -784,10 +815,12 @@ describe('Flow', () => {
 
     it('offers Cancel until the import starts', async () => {
       let release!: () => void;
-      setup({ overrides: { consumeFile: () => new Promise<FakeReply>((r) => (release = () => r({}))) } });
+      const run = hold();
+      setup({ overrides: { ...run.overrides, consumeFile: () => new Promise<FakeReply>((r) => (release = () => r({}))) } });
       await toReview();
       click('Start transfer');
-      expect(screen.getByRole('button', { name: 'Cancel transfer' })).toBeInTheDocument();
+      expect(await screen.findByRole('button', { name: 'Cancel transfer' })).toBeInTheDocument();
+      run.release();
       await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel transfer' })).not.toBeInTheDocument());
       expect(screen.getByText("The import can't be cancelled once it starts.")).toBeInTheDocument();
       release();
@@ -859,7 +892,7 @@ describe('Flow', () => {
     await toReview();
     const start = () => screen.getByRole('button', { name: 'Start transfer' });
     expect(start()).toBeDisabled();
-    fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+    confirmWrite(PROD);
     expect(start()).toBeEnabled();
     click('Back');
     click('Review transfer');
@@ -905,7 +938,7 @@ describe('Flow', () => {
       const { history } = setup({ find: EVERYWHERE, overrides: { consumeFile: (p) => (p.query.sitecoreContextId === 'ctx-prod' ? { status: 500 } : {}) } });
       fireEvent.click(radio('To', PROD));
       await toReview();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Start transfer');
       expect(await screen.findByRole('heading', { level: 1, name: 'Transfer failed' })).toBeInTheDocument();
       await waitFor(() => expect(entriesIn(history, 'ctx-prod')).toHaveLength(1));
@@ -945,6 +978,48 @@ describe('Flow', () => {
       click('Start transfer');
       expect(await screen.findByText('Transfer complete')).toBeInTheDocument();
       expect(await screen.findByText("Couldn't record this run in Acme · QA's history: /sitecore/system/Modules wasn't found.")).toBeInTheDocument();
+    });
+  });
+
+  describe('Safety', () => {
+    it("follows each environment's own settings: a configured role over the name, and a target it blocks", async () => {
+      setup({ settings: { 'ctx-qa': '{"role":"prod"}', 'ctx-prod': '{"role":"prod","blockAsTarget":true}' } });
+      await waitFor(() => expect(radio('To', PROD)).toBeDisabled());
+      expect(within(group('To')).getByText("Blocked as a target in this environment's settings")).toBeInTheDocument();
+      await toContent();
+      addPath();
+      click('Review transfer');
+      await checked();
+      expect(screen.getByText('Acme · QA is marked as production.')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Start transfer' })).toBeDisabled();
+      confirmWrite(QA);
+      expect(screen.getByRole('button', { name: 'Start transfer' })).toBeEnabled();
+    });
+
+    it('saves a role to the environment from its card, after confirming', async () => {
+      const { calls } = setup();
+      fireEvent.click(within(group('To')).getByRole('button', { name: 'Settings for Acme · QA' }));
+      click('Mark as production');
+      click('Save to Acme · QA');
+      await waitFor(() => expect(within(group('To')).getAllByText('Prod')).toHaveLength(2));
+      const saved = calls.filter((c) => c.key === 'xmc.authoring.graphql' && /^mutation (Create|Update)SettingsItem/.test(c.params.body.query));
+      expect(saved.map((c) => c.params.query.sitecoreContextId)).toEqual(['ctx-qa', 'ctx-qa']);
+    });
+
+    it('blocks Start when a picked item changed on the target since Review, until the checks run again', async () => {
+      let rev = 'r1';
+      const { calls } = setup({ find: (ctx, path) => ({ id: path, rev: ctx === 'ctx-qa' ? rev : undefined }) });
+      await toReview();
+      rev = 'r2';
+      click('Start transfer');
+      const note = await screen.findByRole('note', { name: 'Changed on Acme · QA since you reviewed' });
+      expect(note).toHaveTextContent(`${HOME} · edited`);
+      expect(calls.filter((c) => c.key.startsWith(CT))).toEqual([]);
+      fireEvent.click(within(note).getByRole('button', { name: 'Re-run checks' }));
+      await waitFor(() => expect(screen.queryByRole('note', { name: /^Changed on/ })).not.toBeInTheDocument());
+      click('Start transfer');
+      expect(await screen.findByText('Transfer complete')).toBeInTheDocument();
+      expect(creates(calls)).toContain('ctx-dev');
     });
   });
 
@@ -1166,7 +1241,7 @@ describe('Flow', () => {
       addPath();
       click('Review transfer');
       await checked();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       await waitFor(() => expect(start()).toBeEnabled());
       fireEvent.click(start());
       expect(await screen.findByRole('heading', { level: 1, name: 'Copy failed' })).toBeInTheDocument();
@@ -1210,7 +1285,7 @@ describe('Flow', () => {
       addPath();
       click('Review transfer');
       await checked();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       await waitFor(() => expect(start()).toBeEnabled());
       fireEvent.click(start());
       await screen.findByRole('heading', { level: 1, name: 'Copy failed' });

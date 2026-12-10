@@ -5,13 +5,14 @@ import { backupName, download, localDate } from '@/components/transfer/download'
 import { EnvironmentCards } from '@/components/transfer/EnvironmentCards';
 import type { CopyLanguage } from '@/components/transfer/LanguagePlan';
 import { ActionBar, AppHeader, BTN, MAIN, PageHeading } from '@/components/transfer/Layout';
-import { ReviewStep, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import { ReviewStep, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { RunView } from '@/components/transfer/RunView';
 import { Segmented } from '@/components/transfer/Segmented';
 import { SelectionQueue } from '@/components/transfer/SelectionQueue';
 import { Stepper } from '@/components/transfer/Stepper';
 import { canCopy, languageBackup, useLanguagePlan, useLanguages, type TargetPlan } from '@/components/transfer/useLanguagePlan';
-import { usePreflights, type Preflight } from '@/components/transfer/usePreflight';
+import { useEnvSettings } from '@/components/transfer/useEnvSettings';
+import { useDrift, usePreflights, type Preflight } from '@/components/transfer/usePreflight';
 import { useRun } from '@/components/transfer/useRun';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -68,8 +69,11 @@ const mergeResults = (before: LanguageResult[], retry: LanguageResult[]): Langua
   });
 
 /** The transfer and export flow: Route ▸ Content ▸ Review ▸ Run. Owns the route, the queue and the run. */
-export function Flow({ client, mode, envs, onHome }: Props) {
+export function Flow({ client, mode, envs: granted, onHome }: Props) {
   const transfer = mode === 'transfer';
+  // Each environment with its own settings (role, blocked as a target), read when the flow starts.
+  const { envs, save: saveSettings } = useEnvSettings(client, granted);
+  const drift = useDrift(client);
   const [step, setStep] = useState(0);
   const [sourceId, setSourceId] = useState<string | undefined>(envs[0]?.id);
   // The targets, in the order picked: a transfer writes to each in turn.
@@ -115,10 +119,11 @@ export function Flow({ client, mode, envs, onHome }: Props) {
   const source = envs.find((e) => e.id === sourceId);
   // In the order picked, but production last: a run that stops partway never leaves it ahead of the others.
   const targets = transfer
-    ? targetIds.flatMap((id) => envs.filter((e) => e.id === id && e.id !== sourceId)).sort((a, b) => +needsProdConfirm(a) - +needsProdConfirm(b))
+    ? targetIds.flatMap((id) => envs.filter((e) => e.id === id && e.id !== sourceId && !e.blockAsTarget)).sort((a, b) => +needsProdConfirm(a) - +needsProdConfirm(b))
     : [];
   const routeOk = !!source && (!transfer || targets.length > 0);
-  const prodOk = targets.every((t) => !needsProdConfirm(t) || prodFor.includes(t.id));
+  // A language copy deletes nothing, so only a production target needs its name typed.
+  const prodOk = targets.every((t) => !needsTypedConfirm(t, copy.kind === 'language' ? [] : trees) || prodFor.includes(t.id));
   const names = listOf(targets.map((t) => t.name));
   // A comparison with a target that's no longer picked falls back to the tree.
   const viewing = targets.some((t) => t.id === view) ? view : 'browse';
@@ -220,8 +225,10 @@ export function Flow({ client, mode, envs, onHome }: Props) {
     );
   };
 
-  const start = () => {
+  const start = async () => {
     if (!canStart) return;
+    // Blocks when a picked item changed on a target since its pre-flight check read it.
+    if (transfer && !(await drift.pass(preflights, targets))) return;
     const src = source!;
     setZip(undefined);
     setBackupZips([]);
@@ -394,6 +401,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
             disabledIds={targets.map((t) => t.id)}
             disabledReason={targets.length > 1 ? 'Already a target' : 'Already the target'}
             onChange={changeSource}
+            onSaveSettings={saveSettings}
           />
           {transfer && (
             <>
@@ -419,7 +427,9 @@ export function Flow({ client, mode, envs, onHome }: Props) {
                 value={targets.map((t) => t.id)}
                 disabledIds={source ? [source.id] : []}
                 disabledReason="Already the source"
+                targets
                 onChange={setTargetIds}
+                onSaveSettings={saveSettings}
               />
             </>
           )}
@@ -595,6 +605,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
             publish={transfer ? { checked: publishOn, onChange: setPublishOn } : undefined}
             language={copyLang && { ...copyLang, plan: languagePlan }}
             client={client}
+            drift={drift.found(preflights)}
           />
         </main>
       );
@@ -604,7 +615,7 @@ export function Flow({ client, mode, envs, onHome }: Props) {
           <Button type="button" variant="outline" className={BTN} onClick={() => go(1)}>
             Back
           </Button>
-          <Button type="button" className={BTN} disabled={!canStart} onClick={start}>
+          <Button type="button" className={BTN} disabled={!canStart || drift.checking} onClick={() => void start()}>
             <Icon path={mdiArrowRight} aria-hidden="true" />
             {copyLang ? 'Start copy' : transfer ? 'Start transfer' : 'Create package'}
           </Button>
