@@ -454,27 +454,27 @@ async function languagesOf(client: SdkClient, env: Env): Promise<string[]> {
 
 // Values go in as variables, each field on its own so no input type name is needed. Each is declared non-null (lists
 // of non-null), which fits a field of that type whatever its own nullability.
-const PUBLISH_MUTATION = `mutation Publish($source: String!, $targets: [String!]!, $paths: [String!]!, $subItems: Boolean!, $languages: [String!]!) {
+// Literals, not variables: these input types were verified live only in this form.
+const publishMutation = (paths: string[], subItems: boolean, languages: string[]) => `mutation {
   publishItem(input: {
-    sourceDatabase: $source
-    targetDatabases: $targets
-    rootItemPaths: $paths
-    publishSubItems: $subItems
+    sourceDatabase: ${JSON.stringify(DATABASE)}
+    targetDatabases: ${JSON.stringify([EDGE])}
+    rootItemPaths: ${JSON.stringify(paths)}
+    publishSubItems: ${subItems}
     publishRelatedItems: false
     publishItemMode: SMART
-    languages: $languages
+    languages: ${JSON.stringify(languages)}
     displayName: "Content Transfer"
   }) { operationId }
 }`;
-const publishVariables = (paths: string[], subItems: boolean, languages: string[]) => ({ source: DATABASE, targets: [EDGE], paths, subItems, languages });
-const STATUS_QUERY = `query PublishingStatus($id: String!) { publishingStatus(publishingOperationId: $id) { state isDone isFailed processed } }`;
+const statusQuery = (id: string) => `query { publishingStatus(publishingOperationId: ${JSON.stringify(id)}) { state isDone isFailed processed } }`;
 
 async function waitForPublish(client: SdkClient, env: Env, id: string, cb: RunCallbacks, signal?: AbortSignal) {
   const deadline = Date.now() + TIMING.publishTimeoutMs;
   let shown: number | undefined;
   for (;;) {
     signal?.throwIfAborted();
-    const s = (await retrying(env, cb, signal, () => graphql(client, env, STATUS_QUERY, { id }, undefined, REQUEST_TIMEOUT.statusMs)))?.publishingStatus;
+    const s = (await retrying(env, cb, signal, () => graphql(client, env, statusQuery(id), {}, undefined, REQUEST_TIMEOUT.statusMs)))?.publishingStatus;
     if (s?.isFailed) throw new Error(`${env.name} reported the publish as failed (${s.state ?? 'FAILED'}).`);
     if (typeof s?.processed === 'number' && s.processed !== shown) {
       shown = s.processed;
@@ -568,7 +568,7 @@ export async function publishStep(
     for (const [subItems, paths] of groups) {
       if (!paths.length) continue;
       signal?.throwIfAborted();
-      const id: string | undefined = (await graphql(client, env, PUBLISH_MUTATION, publishVariables(paths, subItems, langs)))?.publishItem?.operationId;
+      const id: string | undefined = (await graphql(client, env, publishMutation(paths, subItems, langs), {}))?.publishItem?.operationId;
       if (!id) throw new Error(`${env.name} didn't start the publish.`);
       await waitForPublish(client, env, id, cb, signal);
     }

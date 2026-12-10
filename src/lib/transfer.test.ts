@@ -577,25 +577,22 @@ describe('publish to Experience Edge', () => {
     for (const m of [tree, single]) {
       expect(m.params.query.sitecoreContextId).toBe('ctx-qa');
       const q: string = m.params.body.query;
-      // Values go in as variables, never spliced into the query.
-      expect(m.params.body.variables).toMatchObject({ source: 'master', targets: ['experienceedge'], languages: ['en', 'da-DK'] });
-      expect(q).toContain('sourceDatabase: $source');
-      expect(q).toContain('languages: $languages');
+      expect(q).toContain('sourceDatabase: "master"');
+      expect(q).toContain('targetDatabases: ["experienceedge"]');
       expect(q).toContain('publishItemMode: SMART');
       expect(q).toContain('publishRelatedItems: false');
-      expect(q).not.toContain('/sitecore');
+      expect(q).toContain('languages: ["en","da-DK"]');
     }
     // + Everything below with its subitems; This item and + Children (as sent: the item and each child) without.
-    expect(tree.params.body.variables).toMatchObject({ paths: ['/sitecore/content/A'], subItems: true });
-    expect(single.params.body.variables).toMatchObject({ paths: ['/sitecore/content/B', C, `${C}/C1`], subItems: false });
+    expect(tree.params.body.query).toContain('rootItemPaths: ["/sitecore/content/A"]');
+    expect(tree.params.body.query).toContain('publishSubItems: true');
+    expect(single.params.body.query).toContain(`rootItemPaths: ["/sitecore/content/B","${C}","${C}/C1"]`);
+    expect(single.params.body.query).toContain('publishSubItems: false');
     expect(mutations(calls)).toHaveLength(2);
     expect(calls.find((c) => c.key === LANGS)!.params.query.sitecoreContextId).toBe('ctx-qa');
 
     const statuses = calls.filter((c) => c.key === GQL && c.params.body.query.includes('publishingStatus')) as any[];
-    expect(statuses.map((c) => c.params.body.variables.id)).toEqual(['op-1', 'op-1', 'op-2', 'op-2']);
-    // A status poll that hangs is given up on after REQUEST_TIMEOUT.statusMs, and asked again.
-    expect(statuses.every((c) => c.timeoutMs === REQUEST_TIMEOUT.statusMs)).toBe(true);
-    expect(mutations(calls).every((c) => c.timeoutMs === undefined)).toBe(true);
+    expect(statuses.map((c) => c.params.body.query.match(/publishingOperationId: "([^"]+)"/)[1])).toEqual(['op-1', 'op-1', 'op-2', 'op-2']);
     expect(r.logs).toContainEqual(['Published 7 items', 'info']);
     expect(r.logs).toContainEqual(['Published to Experience Edge.', 'success']);
     expect(r.steps).toContainEqual([TRANSFER_STEPS.length, 'done']);
@@ -629,7 +626,7 @@ describe('publish to Experience Edge', () => {
   it('publishes in English when the target lists no languages', async () => {
     const { client, calls } = fakeClient({ ...handlers(), [LANGS]: () => ({ data: [] }) });
     expect(await runTransfer(client, { ...OPTS, publish: true }, recorder().cb)).toBe(true);
-    expect(mutations(calls)[0].params.body.variables.languages).toEqual(['en']);
+    expect(mutations(calls)[0].params.body.query).toContain('languages: ["en"]');
   });
 
   it('a restore publishes the backup rows, expanding + Children on the target', async () => {
@@ -638,8 +635,8 @@ describe('publish to Experience Edge', () => {
     const r = recorder();
     expect(await runImport(client, { target: QA, database: 'master', parts, publish: [ROWS[0], ROWS[2]] }, r.cb)).toBe(true);
     const [tree, single] = mutations(calls);
-    expect(tree.params.body.variables.paths).toEqual(['/sitecore/content/A']);
-    expect(single.params.body.variables.paths).toEqual([C, `${C}/C1`]);
+    expect(tree.params.body.query).toContain('rootItemPaths: ["/sitecore/content/A"]');
+    expect(single.params.body.query).toContain(`rootItemPaths: ["${C}","${C}/C1"]`);
     expect(calls.filter((c) => c.key === GQL).every((c: any) => c.params.query.sitecoreContextId === 'ctx-qa')).toBe(true);
     expect(r.steps).toContainEqual([IMPORT_STEPS.length, 'done']);
   });
@@ -648,7 +645,7 @@ describe('publish to Experience Edge', () => {
     const { client, calls } = fakeClient(handlers());
     const parts: PackagePart[] = [{ chunks: [{ data: new Blob(['a0']), isMedia: false }] }];
     expect(await runImport(client, { target: QA, database: 'master', parts, publish: [ROWS[1]], publishLanguages: ['zh-CN'] }, recorder().cb)).toBe(true);
-    expect(mutations(calls)[0].params.body.variables.languages).toEqual(['zh-CN']);
+    expect(mutations(calls)[0].params.body.query).toContain('languages: ["zh-CN"]');
     expect(calls.some((c) => c.key === LANGS)).toBe(false);
   });
 

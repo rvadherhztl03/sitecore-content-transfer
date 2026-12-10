@@ -678,7 +678,7 @@ describe('Flow', () => {
       const [publish] = publishes(calls);
       expect(publishes(calls)).toHaveLength(1);
       expect(publish.params.query.sitecoreContextId).toBe('ctx-qa');
-      expect(publish.params.body.variables.paths).toEqual([HOME]);
+      expect(publish.params.body.query).toContain(`rootItemPaths: ["${HOME}"]`);
       // The activity log (collapsed on Complete) ends the publish step before the run.
       expect(screen.getByText('Published to Experience Edge.')).toBeInTheDocument();
     });
@@ -703,7 +703,7 @@ describe('Flow', () => {
       click('Restore now');
       expect(await screen.findByRole('heading', { level: 1, name: 'Restore complete' })).toBeInTheDocument();
       expect(publishes(calls)).toHaveLength(2);
-      expect(publishes(calls)[1].params.body.variables.paths).toEqual([HOME]);
+      expect(publishes(calls)[1].params.body.query).toContain(`rootItemPaths: ["${HOME}"]`);
     });
   });
 
@@ -1241,7 +1241,7 @@ describe('Flow', () => {
       expect(await screen.findByRole('heading', { level: 1, name: 'Restore complete' })).toBeInTheDocument();
       const publishes = (calls as any[]).filter((c) => c.params?.body?.query?.includes('publishItem'));
       expect(publishes).toHaveLength(1);
-      expect(publishes[0].params.body.variables.languages).toEqual(['zh-CN']);
+      expect(publishes[0].params.body.query).toContain('languages: ["zh-CN"]');
     });
 
     it('Restore warns that it puts back every language', async () => {
