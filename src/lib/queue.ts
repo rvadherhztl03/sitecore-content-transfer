@@ -116,22 +116,48 @@ const times = (n: number, one: string, many: string) => (n === 1 ? one : many);
 const isModule = (parsed: unknown): parsed is { items: { includes: unknown[] } } =>
   Array.isArray((parsed as { items?: { includes?: unknown } } | null)?.items?.includes);
 
+// Rules take the include scopes but DescendantsOnly, plus Ignored (null): that item and everything below it.
+const RULE_SCOPES = new Map<string, Scope | null>([...[...MODULE_SCOPES].filter(([k]) => k !== 'descendantsonly'), ['ignored', null]]);
+type Rule = { path: string; scope: Scope | null; push: MergeStrategy };
+
+// Sitecore paths ignore case.
+const isUnder = (path: string, root: string) => path.toLowerCase().startsWith(`${root.toLowerCase()}/`);
+const atOrUnder = (path: string, root: string) => path.toLowerCase() === root.toLowerCase() || isUnder(path, root);
+/** Whether a row at `root` with `scope` reaches `path` below it. */
+const reaches = (root: string, scope: Scope, path: string) =>
+  isUnder(path, root) && (scope === 'ItemAndDescendants' || (scope === 'ItemAndChildren' && !path.slice(root.length + 1).includes('/')));
+
 /**
  * Reads a Sitecore CLI module file's includes as queue rows, with a note on anything skipped or approximated.
  * - scope: DescendantsOnly becomes "+ Everything below", which also brings the item itself (the API has no descendants-only scope).
  * - allowedPushOperations (default CreateUpdateAndDelete): CreateOnly keeps, CreateAndUpdate replaces the item,
  *   CreateUpdateAndDelete replaces everything below, or just the item when the scope has no "below" to replace.
  * - Skipped: Ignored scope, a database other than master, and includes without a path or with a value Sitecore doesn't list.
- * - rules aren't supported: the include's whole path is added.
+ * - rules (paths relative to the include, first match wins, `*` matches whatever earlier rules didn't): each rule
+ *   that isn't Ignored becomes its own row, with the include's push operations when it names none. What no rule
+ *   matches stays the include's row; when `*` is Ignored that row shrinks to the include item alone, kept as it is on
+ *   the target (Keep what's there) so the rules' items have a parent. The API can't leave part of a tree out, so a row
+ *   that reaches into an earlier rule's path still brings it: the note names the ignored paths that end up included.
  */
 function parseModule(parsed: { items: { includes: unknown[] } }, fileName: string): { trees: DataTree[]; note: string } {
   const rows: DataTree[] = [];
   let skipped = 0;
-  let ruled = 0;
+  let skippedRules = 0;
+  let overlaps = 0;
+  const ignoredIncluded = new Set<string>();
   let descendantsOnly = 0;
+  // Adds a row, counting the earlier rules (`within`) it reaches into but can't leave out.
+  const row = (itemPath: string, scope: Scope, mergeStrategy: MergeStrategy, within: Rule[]) => {
+    // withScope drops a merge the scope doesn't allow (replacing everything below, for all but + Everything below).
+    rows.push(withScope({ itemPath, scope, mergeStrategy }, scope));
+    for (const r of within.filter((r) => reaches(itemPath, scope, r.path))) {
+      if (r.scope) overlaps++;
+      else ignoredIncluded.add(r.path);
+    }
+  };
   for (const include of parsed.items.includes) {
     const inc = (include && typeof include === 'object' ? include : {}) as Record<string, unknown>;
-    const path = typeof inc.path === 'string' ? inc.path.trim() : '';
+    const path = typeof inc.path === 'string' ? key(inc.path.trim()) : '';
     const scopeName = lower(inc.scope, 'itemanddescendants');
     const scope = MODULE_SCOPES.get(scopeName);
     const push = MODULE_PUSH.get(lower(inc.allowedPushOperations, 'createupdateanddelete'));
@@ -140,14 +166,45 @@ function parseModule(parsed: { items: { includes: unknown[] } }, fileName: strin
       continue;
     }
     if (scopeName === 'descendantsonly') descendantsOnly++;
-    if (Array.isArray(inc.rules) && inc.rules.length) ruled++;
-    // withScope drops a merge the scope doesn't allow (replacing everything below, for all but + Everything below).
-    rows.push(withScope({ itemPath: path, scope, mergeStrategy: push }, scope));
+
+    const rules: Rule[] = [];
+    // What no rule matches: the include's own scope, unless `*` says otherwise.
+    let rest: { scope: Scope | null; push: MergeStrategy } = { scope, push };
+    const given: unknown[] = Array.isArray(inc.rules) ? inc.rules : [];
+    for (const [i, value] of given.entries()) {
+      const r = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
+      const rel = typeof r.path === 'string' ? r.path.trim() : '';
+      const ruleScope = RULE_SCOPES.get(lower(r.scope, ''));
+      const rulePush = r.allowedPushOperations === undefined ? push : MODULE_PUSH.get(lower(r.allowedPushOperations, ''));
+      if (rel === '*' && ruleScope !== undefined && rulePush) {
+        // `*` takes everything earlier rules didn't match, so rules after it never apply.
+        rest = { scope: ruleScope && scope, push: rulePush };
+        skippedRules += given.length - i - 1;
+        break;
+      }
+      const stripped = rel.replace(/^\/+|\/+$/g, '');
+      // A path already under /sitecore is taken as it is; anything else is relative to the include.
+      const full = /^\/sitecore(\/|$)/i.test(rel) ? key(rel) : `${path}/${stripped}`;
+      // Not valid, or an earlier rule matches its item first.
+      if (!stripped || ruleScope === undefined || !rulePush || rules.some((e) => atOrUnder(full, e.path))) {
+        skippedRules++;
+        continue;
+      }
+      rules.push({ path: full, scope: ruleScope, push: rulePush });
+    }
+
+    if (rest.scope) row(path, rest.scope, rest.push, rules);
+    else if (scopeName !== 'descendantsonly' && rules.some((r) => r.scope)) row(path, 'SingleItem', 'KeepExistingItem', []);
+    rules.forEach((r, i) => r.scope && row(r.path, r.scope, r.push, rules.slice(0, i)));
   }
   const trees = mergeTrees([], rows);
+  const ignored = [...ignoredIncluded];
   const notes = [
     skipped && `Skipped ${skipped} (ignored, not in master or not valid).`,
-    ruled && `${ruled} had rules, so ${times(ruled, 'its whole tree was', 'their whole trees were')} added.`,
+    skippedRules && `Skipped ${skippedRules} ${times(skippedRules, 'rule', 'rules')} (not valid, or an earlier rule matches first).`,
+    ignored.length &&
+      `Rules ignore ${ignored.join(', ')}, but ${times(ignored.length, 'it is', 'they are')} inside a tree that is added (the API can't leave part of a tree out): narrow ${times(ignored.length, 'the row that brings it', 'the rows that bring them')} before you transfer.`,
+    overlaps && `${overlaps} ${times(overlaps, 'rule sits', 'rules sit')} inside another row's tree, which sends ${times(overlaps, 'its', 'their')} items too.`,
     descendantsOnly &&
       `${descendantsOnly} ${times(descendantsOnly, 'was', 'were')} descendants only, so ${times(descendantsOnly, 'it was', 'they were')} added as + Everything below, which also brings the item itself.`,
   ].filter(Boolean);

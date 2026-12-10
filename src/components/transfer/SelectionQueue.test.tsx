@@ -165,7 +165,7 @@ describe('SelectionQueue', () => {
       ]),
     );
     expect(await screen.findByRole('status')).toHaveTextContent(
-      'Loaded 3 items from Project.module.json. Skipped 2 (ignored, not in master or not valid). 1 had rules, so its whole tree was added. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
+      'Loaded 3 items from Project.module.json. Skipped 2 (ignored, not in master or not valid). Rules ignore /sitecore/content/Acme/Data, but it is inside a tree that is added (the API can\'t leave part of a tree out): narrow the row that brings it before you transfer. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
     );
   });
 
