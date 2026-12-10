@@ -4,17 +4,23 @@ import type { ApplicationContext } from '@sitecore-marketplace-sdk/client';
 /** `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one. */
 export type Env = { id: string; name: string; contextId: string; tenantName?: string; liveContextId?: string };
 
+/** `timeoutMs`: this request's own timeout, instead of the client's default (the SDK then throws CoreError TIMEOUT). */
+export type CallOptions = { params?: unknown; timeoutMs?: number };
+
 export interface SdkClient {
-  query(key: string, options?: { params?: unknown }): Promise<any>;
-  mutate(key: string, options?: { params?: unknown }): Promise<any>;
+  query(key: string, options?: CallOptions): Promise<any>;
+  mutate(key: string, options?: CallOptions): Promise<any>;
 }
 
+/** `code`: the SDK's own error code (CoreError), such as 'TIMEOUT', when the request got no HTTP answer. */
 export class SdkError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  code?: string;
+  constructor(message: string, status?: number, code?: string) {
     super(message);
     this.name = 'SdkError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -87,16 +93,20 @@ export async function call<T = any>(
   kind: 'query' | 'mutate',
   key: string,
   params: { path?: Record<string, unknown>; query?: Record<string, unknown>; body?: unknown } = {},
+  timeoutMs?: number,
 ): Promise<{ data: T; response?: Response }> {
-  const options = { params: { ...params, query: { ...params.query, sitecoreContextId: env.contextId } } };
+  const options: CallOptions = { params: { ...params, query: { ...params.query, sitecoreContextId: env.contextId } } };
+  if (timeoutMs) options.timeoutMs = timeoutMs;
+  // The SDK's own error (no HTTP answer, such as CoreError TIMEOUT): no status, its code kept.
+  const failed = (e: any) => new SdkError(errorText(e) || 'SDK call failed', undefined, typeof e?.code === 'string' ? e.code : undefined);
   let res: any;
   try {
     res = await client[kind](key, options);
   } catch (e) {
-    throw new SdkError(errorText(e) || 'SDK call failed');
+    throw failed(e);
   }
   // query() catches thrown errors into `error` and wraps the hey-api result in `data`.
-  if (kind === 'query' && res?.error !== undefined) throw new SdkError(errorText(res.error) || 'SDK call failed');
+  if (kind === 'query' && res?.error !== undefined) throw failed(res.error);
   const { data, error, response } = (kind === 'query' ? res?.data : res) ?? {};
   if ((response && !response.ok) || error !== undefined) {
     const status: number | undefined = response?.status;
@@ -118,10 +128,9 @@ export async function graphql(
   query: string,
   variables: Record<string, unknown>,
   key: 'xmc.authoring.graphql' | 'xmc.live.graphql' = 'xmc.authoring.graphql',
+  timeoutMs?: number,
 ): Promise<any> {
-  const { data } = await call(client, env, 'mutate', key, {
-    body: { query, variables },
-  });
+  const { data } = await call(client, env, 'mutate', key, { body: { query, variables } }, timeoutMs);
   if (data?.errors?.length) throw new SdkError(data.errors[0].message);
   return data?.data;
 }

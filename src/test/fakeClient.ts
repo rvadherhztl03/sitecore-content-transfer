@@ -5,9 +5,10 @@ export type FakeReply = { data?: unknown; status?: number; headers?: Record<stri
 type Handler = (params: any) => FakeReply | Promise<FakeReply>;
 
 export function fakeClient(handlers: Record<string, Handler>) {
-  const calls: { kind: 'query' | 'mutate'; key: string; params: any }[] = [];
-  const run = async (kind: 'query' | 'mutate', key: string, opts?: { params?: unknown }) => {
-    calls.push({ kind, key, params: opts?.params });
+  // `timeoutMs`: the request's own timeout, when the call set one.
+  const calls: { kind: 'query' | 'mutate'; key: string; params: any; timeoutMs?: number }[] = [];
+  const run = async (kind: 'query' | 'mutate', key: string, opts?: { params?: unknown; timeoutMs?: number }) => {
+    calls.push({ kind, key, params: opts?.params, ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
     const handler = handlers[key];
     if (!handler) throw new Error(`unexpected call ${key}`);
     let reply: FakeReply;

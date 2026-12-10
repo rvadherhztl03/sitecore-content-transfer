@@ -4,7 +4,7 @@ import { inParallel } from '@/lib/parallel';
 import { sameId } from '@/lib/preflight';
 import { item } from '@/lib/related';
 import { call, graphql, type Env, type SdkClient } from '@/lib/sdk';
-import { backUp, publishStep, retrying, runSteps, type DataTree, type RunCallbacks } from '@/lib/transfer';
+import { BACKUP_SHARE, backUp, publishStep, retrying, runSteps, type DataTree, type RunCallbacks } from '@/lib/transfer';
 
 /**
  * What an environment's authoring GraphQL offers for copying one language, read from its schema (introspection, read-only):
@@ -403,8 +403,7 @@ export function languageSteps(source: Env, targets: Env[], language: string, pub
 export type LanguageResult = { target: Env; added: string[]; updated: string[]; skipped: LanguageRow[]; failed: { itemId: string; path: string; error: string }[] };
 
 const AGENT_UPDATE = 'xmc.agent.contentUpdateContent';
-// The share of the progress bar the backups take, when there are any (as in a transfer), and the source read's share of the rest.
-const BACKUP_SHARE = 20;
+// The source read's share of the progress bar after the backups (which take BACKUP_SHARE, as in a transfer).
 const READ_SHARE = 0.1;
 const num = (n: number) => n.toLocaleString('en-US');
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));

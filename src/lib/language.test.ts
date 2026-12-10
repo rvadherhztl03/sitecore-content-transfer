@@ -629,7 +629,7 @@ describe('runLanguageCopy', () => {
   };
   const publishReply = (p: any): FakeReply | null => {
     const q: string = p.body.query;
-    if (q.startsWith('mutation {') && q.includes('publishItem')) return { data: { data: { publishItem: { operationId: 'op-1' } } } };
+    if (q.startsWith('mutation Publish')) return { data: { data: { publishItem: { operationId: 'op-1' } } } };
     if (q.includes('publishingStatus')) return { data: { data: { publishingStatus: { state: 'COMPLETED', isDone: true, isFailed: false, processed: 1 } } } };
     return null;
   };
@@ -827,7 +827,7 @@ describe('runLanguageCopy', () => {
       expect(results[0]).toMatchObject({ added: [], updated: [`${R}/Home/About`], failed: [{ itemId: 'home', path: `${R}/Home`, error: 'Field refused.' }] });
       expect(s.logs).toContainEqual([`Deleted the ${LABEL} version just added to ${R}/Home, since its fields couldn't be written.`, 'warning']);
       const publish = (s.calls as any[]).find((c) => c.params.body?.query?.includes('publishItem'));
-      expect(publish.params.body.query).toContain(`rootItemPaths: ${JSON.stringify([`${R}/Home/About`])}`);
+      expect(publish.params.body.variables.paths).toEqual([`${R}/Home/About`]);
     });
 
     it('without a delete-version mutation, is named in the log for deleting by hand', async () => {
@@ -943,10 +943,7 @@ describe('runLanguageCopy', () => {
     expect((await copy(s, { publish: true })).ok).toBe(true);
     const publishes = (s.calls as any[]).filter((c) => c.params.body?.query?.includes('publishItem'));
     expect(publishes).toHaveLength(1);
-    const q: string = publishes[0].params.body.query;
-    expect(q).toContain(`rootItemPaths: ${JSON.stringify([`${R}/Home`, `${R}/Home/About`])}`);
-    expect(q).toContain('languages: ["zh-CN"]');
-    expect(q).toContain('publishSubItems: false');
+    expect(publishes[0].params.body.variables).toMatchObject({ paths: [`${R}/Home`, `${R}/Home/About`], languages: ['zh-CN'], subItems: false });
     expect(s.calls.some((c) => c.key === 'xmc.sites.listLanguages')).toBe(false);
     expect(s.steps).toContainEqual([2, 'done']);
   });

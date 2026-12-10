@@ -1,7 +1,7 @@
 import { buildPackage, type ChunkData, type PackageItem, type PackagePart } from '@/lib/package';
 import { inParallel } from '@/lib/parallel';
 import type { ItemCheck } from '@/lib/preflight';
-import { SdkError, call, fetchChildren, fetchItemId, graphql, type Env, type SdkClient } from '@/lib/sdk';
+import { SdkError, call, fetchItemId, graphql, type Env, type SdkClient } from '@/lib/sdk';
 
 // The API only knows SingleItem and ItemAndDescendants; ItemAndChildren is expanded before the job is created.
 export type Scope = 'SingleItem' | 'ItemAndChildren' | 'ItemAndDescendants';
@@ -67,7 +67,7 @@ export const backgroundNote = (items: number, targets: string[]) => {
 export const BLOB_SUCCESS = ['OK', 'Transferred', 'Consumed'];
 export const BLOB_FAILURE = ['Error', 'Failed', 'Discarded'];
 // The share of the progress bar the backup step takes, when there is one, and where the publish step starts.
-const BACKUP_SHARE = 20;
+export const BACKUP_SHARE = 20;
 const PUBLISH_FROM = 95;
 // The publishing target every publish goes to.
 const EDGE = 'experienceedge';
@@ -81,8 +81,30 @@ const infoOf = (sets: ChunkSet[]) => ({
   itemCount: sets.reduce((n, s) => n + (s.TotalItemCount ?? 0), 0),
 });
 
-// fetchChildren reads at most this many children.
-const MAX_CHILDREN = 1000;
+// Children per page of the authoring API's cursor paging.
+export const CHILDREN_PAGE = 1000;
+const CHILDREN_PAGE_QUERY = `query ChildPaths($path: String!, $first: Int!, $after: String) {
+  item(where: { path: $path, database: "master" }) {
+    children(first: $first, after: $after) { nodes { path } pageInfo { hasNextPage endCursor } }
+  }
+}`;
+
+type ChildPage = { nodes?: { path: string }[]; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
+
+/** Every direct child's path, a page at a time; a cursor that doesn't move on ends it rather than looping. */
+async function childPaths(client: SdkClient, env: Env, path: string, signal?: AbortSignal): Promise<string[]> {
+  const paths: string[] = [];
+  let after: string | null = null;
+  for (;;) {
+    signal?.throwIfAborted();
+    const children: ChildPage | undefined = (await graphql(client, env, CHILDREN_PAGE_QUERY, { path, first: CHILDREN_PAGE, after }))?.item?.children;
+    paths.push(...(children?.nodes ?? []).map((n) => n.path));
+    const next: string | null = children?.pageInfo?.hasNextPage ? (children.pageInfo.endCursor ?? null) : null;
+    if (!next || next === after) return paths;
+    after = next;
+  }
+}
+
 const pathKey = (path: string) => path.replace(/\/+$/, '').toLowerCase();
 
 /**
@@ -98,17 +120,12 @@ export async function expandTrees(client: SdkClient, env: Env, trees: DataTree[]
       continue;
     }
     signal?.throwIfAborted();
-    const children = await fetchChildren(client, env, t.itemPath);
-    if (children.length >= MAX_CHILDREN) {
-      throw new Error(
-        `${t.itemPath} has 1,000 or more children, too many to add one by one. Use + Everything below, or pick the children you need.`,
-      );
-    }
+    const children = await childPaths(client, env, t.itemPath, signal);
     // Replacing a child's tree would delete what lies below it, which + Children leaves out: replace each item only.
     const merge = t.mergeStrategy === 'OverrideExistingTree' ? 'OverrideExistingItem' : t.mergeStrategy;
     const single = (itemPath: string): DataTree => ({ itemPath, scope: 'SingleItem', mergeStrategy: merge });
-    out.push(single(t.itemPath), ...children.filter((c) => !listed.has(pathKey(c.path))).map((c) => single(c.path)));
-    cb.onLog(`Including ${children.length} children of ${t.itemPath}.`, 'info');
+    out.push(single(t.itemPath), ...children.filter((c) => !listed.has(pathKey(c))).map(single));
+    cb.onLog(`Including ${num(children.length)} children of ${t.itemPath}.`, 'info');
   }
   return out;
 }
@@ -132,11 +149,19 @@ const num = (n: number) => n.toLocaleString('en-US');
 export const skippedWarning = ({ processed, skipped }: Tally, from: string, noun: string) =>
   `Sitecore skipped ${num(skipped)} of ${num(processed + skipped)} items while packaging on ${from} (items that failed or were filtered out). Check those items before relying on this ${noun}.`;
 
+// Per-request timeouts (the client's default is 5 min), only on calls that are safe to repeat: a timeout there is
+// retried like a busy answer. Creating, assembling, importing and publishing keep the default and are never repeated.
+export const REQUEST_TIMEOUT = { chunkMs: 120_000, statusMs: 30_000 };
+
+// The most a multi-target transfer keeps of the source's chunks, to copy to its later targets.
+export const CHUNK_CACHE = { maxBytes: 512 * 1024 * 1024 };
+
 // Brief failures worth another try: a busy or unreachable service, or the SDK's own request timeout
-// (CoreError TIMEOUT, "[client SDK] Request timed out"), which `call` wraps without a status.
+// (CoreError TIMEOUT, "[client SDK] Request timed out"), which `call` wraps without a status, keeping its code.
 const TRANSIENT = [429, 502, 503, 504];
 const isTransient = (e: unknown): e is SdkError =>
-  e instanceof SdkError && (e.status === undefined ? /request timed out/i.test(e.message) : TRANSIENT.includes(e.status));
+  e instanceof SdkError &&
+  (e.status === undefined ? e.code === 'TIMEOUT' || /request timed out/i.test(e.message) : TRANSIENT.includes(e.status));
 const busy = (env: Env, e: SdkError) => (e.status ? `${env.name} answered HTTP ${e.status}.` : `${env.name} didn't answer in time.`);
 
 // Runs `fn`, and again after each wait in TIMING.retryMs while it fails briefly. Only for calls that are safe to repeat.
@@ -180,7 +205,7 @@ export async function waitForPackage(
   for (;;) {
     signal?.throwIfAborted();
     const data = await retrying(env, cb, signal, () =>
-      call<{ State?: string; ChunkSetsMetadata?: ChunkSet[] }>(client, env, 'query', CT + 'getContentTransferStatus', { path: { transferId } }),
+      call<{ State?: string; ChunkSetsMetadata?: ChunkSet[] }>(client, env, 'query', CT + 'getContentTransferStatus', { path: { transferId } }, REQUEST_TIMEOUT.statusMs),
     ).then(
       (r) => r.data,
       (e) => {
@@ -232,7 +257,7 @@ async function whenStored(client: SdkClient, env: Env, fileName: string, signal?
   const deadline = Date.now() + TIMING.uploadedWaitMs;
   for (;;) {
     signal?.throwIfAborted();
-    const data = await call(client, env, 'query', CT + 'getBlobState', { query: { fileName } }).then(
+    const data = await call(client, env, 'query', CT + 'getBlobState', { query: { fileName } }, REQUEST_TIMEOUT.statusMs).then(
       (r) => r.data,
       (e) => {
         if (!isTransient(e) && !(e instanceof SdkError && e.status === 404)) throw e;
@@ -268,7 +293,7 @@ export async function verifyFiles(client: SdkClient, env: Env, files: string[], 
     for (;;) {
       signal?.throwIfAborted();
       // A brief failure here says nothing about the import: count it as still importing and poll on.
-      const data = await call(client, env, 'query', CT + 'getBlobState', { query: { fileName } }).then(
+      const data = await call(client, env, 'query', CT + 'getBlobState', { query: { fileName } }, REQUEST_TIMEOUT.statusMs).then(
         (r) => r.data,
         (e) => {
           if (!isTransient(e)) throw e;
@@ -381,7 +406,7 @@ async function fetchChunk(
 ): Promise<{ blob: Blob; isMedia: boolean; itemCount?: number }> {
   // mutate, not query: query() keeps every result in the ClientSDK cache, which would hold every chunk Blob.
   const { data, response } = await retrying(env, cb, signal, () =>
-    call<Blob>(client, env, 'mutate', CT + 'getChunk', { path: { transferId, chunksetId, chunkId } }),
+    call<Blob>(client, env, 'mutate', CT + 'getChunk', { path: { transferId, chunksetId, chunkId } }, REQUEST_TIMEOUT.chunkMs),
   );
   // Never pass a non-binary body on to a target or a package.
   if (!(data instanceof Blob)) throw new Error(`${env.name} returned no data for chunk ${chunkId + 1} of chunk set ${chunksetId}.`);
@@ -396,7 +421,7 @@ async function fetchChunk(
 
 // Saving the same chunk index again overwrites it, so a save is safe to retry.
 const saveChunk = (client: SdkClient, env: Env, cb: RunCallbacks, signal: AbortSignal | undefined, params: Parameters<typeof call>[4]) =>
-  retrying(env, cb, signal, () => call(client, env, 'mutate', CT + 'saveChunk', params));
+  retrying(env, cb, signal, () => call(client, env, 'mutate', CT + 'saveChunk', params, REQUEST_TIMEOUT.chunkMs));
 
 async function completeSets(client: SdkClient, env: Env, transferId: string, chunksetIds: string[], signal?: AbortSignal) {
   const files: string[] = [];
@@ -427,27 +452,29 @@ async function languagesOf(client: SdkClient, env: Env): Promise<string[]> {
   return names.length ? names : ['en'];
 }
 
-// Values go in as GraphQL literals (JSON strings and lists are valid ones), so no input type names are needed.
-const publishMutation = (paths: string[], subItems: boolean, languages: string[]) => `mutation {
+// Values go in as variables, each field on its own so no input type name is needed. Each is declared non-null (lists
+// of non-null), which fits a field of that type whatever its own nullability.
+const PUBLISH_MUTATION = `mutation Publish($source: String!, $targets: [String!]!, $paths: [String!]!, $subItems: Boolean!, $languages: [String!]!) {
   publishItem(input: {
-    sourceDatabase: ${JSON.stringify(DATABASE)}
-    targetDatabases: ${JSON.stringify([EDGE])}
-    rootItemPaths: ${JSON.stringify(paths)}
-    publishSubItems: ${subItems}
+    sourceDatabase: $source
+    targetDatabases: $targets
+    rootItemPaths: $paths
+    publishSubItems: $subItems
     publishRelatedItems: false
     publishItemMode: SMART
-    languages: ${JSON.stringify(languages)}
+    languages: $languages
     displayName: "Content Transfer"
   }) { operationId }
 }`;
-const statusQuery = (id: string) => `query { publishingStatus(publishingOperationId: ${JSON.stringify(id)}) { state isDone isFailed processed } }`;
+const publishVariables = (paths: string[], subItems: boolean, languages: string[]) => ({ source: DATABASE, targets: [EDGE], paths, subItems, languages });
+const STATUS_QUERY = `query PublishingStatus($id: String!) { publishingStatus(publishingOperationId: $id) { state isDone isFailed processed } }`;
 
 async function waitForPublish(client: SdkClient, env: Env, id: string, cb: RunCallbacks, signal?: AbortSignal) {
   const deadline = Date.now() + TIMING.publishTimeoutMs;
   let shown: number | undefined;
   for (;;) {
     signal?.throwIfAborted();
-    const s = (await retrying(env, cb, signal, () => graphql(client, env, statusQuery(id), {})))?.publishingStatus;
+    const s = (await retrying(env, cb, signal, () => graphql(client, env, STATUS_QUERY, { id }, undefined, REQUEST_TIMEOUT.statusMs)))?.publishingStatus;
     if (s?.isFailed) throw new Error(`${env.name} reported the publish as failed (${s.state ?? 'FAILED'}).`);
     if (typeof s?.processed === 'number' && s.processed !== shown) {
       shown = s.processed;
@@ -541,7 +568,7 @@ export async function publishStep(
     for (const [subItems, paths] of groups) {
       if (!paths.length) continue;
       signal?.throwIfAborted();
-      const id: string | undefined = (await graphql(client, env, publishMutation(paths, subItems, langs), {}))?.publishItem?.operationId;
+      const id: string | undefined = (await graphql(client, env, PUBLISH_MUTATION, publishVariables(paths, subItems, langs)))?.publishItem?.operationId;
       if (!id) throw new Error(`${env.name} didn't start the publish.`);
       await waitForPublish(client, env, id, cb, signal);
     }
@@ -721,10 +748,14 @@ export async function runTransfer(
     done(pkg(100));
     const all = chunkList(sets);
     const total = all.length;
-    // The source's item counts, from the first copy: each later target reads the same chunks again.
+    // The source's item counts, from the first copy: a later target may read the same chunks again.
     const tally = { processed: 0, skipped: 0 };
 
-    // ponytail: each target copies the chunks from the source again, rather than holding the package in memory.
+    // With several targets, each chunk the first one copies is kept for the rest, so it's read from the source once.
+    // ponytail: kept until CHUNK_CACHE.maxBytes in all, and any chunk beyond that is read from the source again per target;
+    // spill to IndexedDB/OPFS if packages that big become common.
+    const kept: { blob: Blob; isMedia: boolean }[] = [];
+    let keptBytes = 0;
     for (const [k, { env: target }] of targets.entries()) {
       const whole = span(packaged + share * k, packaged + share * (k + 1));
       // The import part of this target's share, up to where its publish starts.
@@ -736,10 +767,15 @@ export async function runTransfer(
       let started = 0;
       let copied = 0;
       // PARALLEL chunks at a time, each read from the source and saved on the target; chunk sets are completed after.
-      await inParallel(all, async ({ set, index: chunkId }) => {
+      await inParallel(all, async ({ set, index: chunkId }, i) => {
         cb.onLog(`Copying chunk ${++started} / ${total}`, 'info');
         const path = { transferId, chunksetId: set.ChunkSetId, chunkId };
-        const { blob, isMedia } = await fetchChunk(client, source, transferId, set.ChunkSetId, chunkId, cb, signal, k === 0 ? tally : undefined);
+        const { blob, isMedia } =
+          kept[i] ?? (await fetchChunk(client, source, transferId, set.ChunkSetId, chunkId, cb, signal, k === 0 ? tally : undefined));
+        if (k === 0 && targets.length > 1 && keptBytes + blob.size <= CHUNK_CACHE.maxBytes) {
+          kept[i] = { blob, isMedia };
+          keptBytes += blob.size;
+        }
         signal?.throwIfAborted();
         await saveChunk(client, target, cb, signal, { path, query: { isMedia }, body: blob });
         cb.onProgress(pct((70 * ++copied) / total));

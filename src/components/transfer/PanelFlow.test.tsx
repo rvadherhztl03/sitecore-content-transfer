@@ -389,8 +389,7 @@ describe('PanelFlow', () => {
       const publishes = calls.filter((c: any) => c.key === 'xmc.authoring.graphql' && c.params.body.query.startsWith('mutation') && !isHistory(c.params)) as any[];
       expect(publishes).toHaveLength(1);
       expect(publishes[0].params.query.sitecoreContextId).toBe(`ctx-${QA}`);
-      expect(publishes[0].params.body.query).toContain(`rootItemPaths: ["${HOME}"]`);
-      expect(publishes[0].params.body.query).toContain('publishSubItems: true');
+      expect(publishes[0].params.body.variables).toMatchObject({ paths: [HOME], subItems: true });
     });
   });
 
