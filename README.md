@@ -113,9 +113,9 @@ A package is a `.zip` with three files:
 |---|---|
 | `package-metadata.json` | `[{ ItemPath, ItemId, Scope, MergeStrategy }]`, one entry per queued item |
 | `package.raif` | The transferred chunks, concatenated |
-| `package-chunks.json` | `[{ chunkSet, index, isMedia, offset, length, itemCount }]`, where each chunk sits inside `package.raif`; `itemCount` (the chunk's `ItemsProcessed`) is left out when Sitecore didn't report it |
+| `package-chunks.json` | `[{ chunkSet, index, isMedia, offset, length, itemCount }]`, where each chunk sits inside `package.raif`; `itemCount` (the chunk's `ItemsProcessed`) is left out when Sitecore didn't report it; `sha256` is the chunk's hex SHA-256, checked before anything is installed |
 
-Installing a package waits for each chunk set's import by its items (`itemCount` totalled, when every chunk has one), like a transfer; without counts it waits 30 minutes. Older zips without `package-chunks.json` still import: `package.raif` is uploaded in 1 MB slices. A bare `.raif` file imports the same way.
+Installing a package waits for each chunk set's import by its items (`itemCount` totalled, when every chunk has one), like a transfer; without counts it waits 30 minutes. A chunk whose bytes don't match its `sha256` stops the install before anything is uploaded ("The package is damaged: chunk N doesn't match its checksum. Nothing was written."); chunks without one (older packages) aren't checked. Older zips without `package-chunks.json` still import: `package.raif` is uploaded in 1 MB slices. A bare `.raif` file imports the same way.
 
 ### Transfer history
 
