@@ -143,7 +143,7 @@ describe('SelectionQueue', () => {
 
   it('loads a Sitecore CLI module file and says what it skipped or approximated', async () => {
     const onChange = setup([]);
-    const module = {
+    const moduleFile = {
       namespace: 'Project',
       items: {
         includes: [
@@ -155,7 +155,7 @@ describe('SelectionQueue', () => {
         ],
       },
     };
-    const file = new File([JSON.stringify(module)], 'Project.module.json', { type: 'application/json' });
+    const file = new File([JSON.stringify(moduleFile)], 'Project.module.json', { type: 'application/json' });
     fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
     await vi.waitFor(() =>
       expect(onChange).toHaveBeenCalledWith([
