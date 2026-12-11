@@ -1,4 +1,5 @@
 import { APP, addJsonItem, deleteJsonItem, listJsonItems } from '@/lib/history';
+import { isTree } from '@/lib/queue';
 import type { Env, SdkClient } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 
@@ -18,8 +19,6 @@ export type SavedTransfer = {
   trees: DataTree[];
   /** The one language a language copy copies; left out for a full transfer. */
   language?: string;
-  backup?: boolean;
-  publish?: boolean;
 };
 
 /** Where each source keeps its saved transfers: one item per transfer, as JSON in its `__Long description`. */
@@ -28,7 +27,7 @@ export const SAVED_PATH = `${APP}/Saved`;
 /** Saves `t` on its source, `env`. */
 export const saveTransfer = (client: SdkClient, env: Env, t: SavedTransfer) => addJsonItem(client, env, 'Saved', t.id, t.at, t);
 
-/** `env`'s saved transfers, newest first, each with the ID of the item that holds it (for Delete). */
+/** `env`'s saved transfers, newest first, each with the ID of the item that holds it (for Delete). Malformed rows are dropped. */
 export async function loadSaved(client: SdkClient, env: Env) {
   const list = await listJsonItems<SavedTransfer>(
     client,
@@ -36,7 +35,7 @@ export async function loadSaved(client: SdkClient, env: Env) {
     SAVED_PATH,
     (v) => typeof v?.name === 'string' && typeof v.sourceId === 'string' && Array.isArray(v.trees) && Array.isArray(v.targetIds),
   );
-  return list.sort((a, b) => b.at.localeCompare(a.at));
+  return list.map((t) => ({ ...t, trees: t.trees.filter(isTree) })).sort((a, b) => b.at.localeCompare(a.at));
 }
 
 export const deleteSaved = (client: SdkClient, env: Env, itemId: string) => deleteJsonItem(client, env, itemId);

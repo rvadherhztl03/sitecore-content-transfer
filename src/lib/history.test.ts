@@ -97,6 +97,13 @@ describe('loadHistory', () => {
     expect((await loadHistory(client, QA)).map((e) => e.id)).toEqual(['newer1', 'older1']);
   });
 
+  it("drops an entry's malformed rows", async () => {
+    const store = historyStore('ctx-qa');
+    const { client } = fakeClient({ [GQL]: historyReply(store) });
+    await addEntry(client, QA, entry({ items: [HOME, { itemPath: '/x' } as never] }));
+    expect((await loadHistory(client, QA))[0].items).toEqual([HOME]);
+  });
+
   it('has no runs when the History folder does not exist yet', async () => {
     const { client } = fakeClient({ [GQL]: historyReply(historyStore('ctx-qa')) });
     expect(await loadHistory(client, QA)).toEqual([]);

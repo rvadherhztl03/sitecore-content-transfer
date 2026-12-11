@@ -91,7 +91,14 @@ const CHILDREN_PAGE_QUERY = `query ChildPaths($path: String!, $first: Int!, $aft
 
 type ChildPage = { nodes?: { path: string }[]; pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } };
 
-/** Every direct child's path, a page at a time; a cursor that doesn't move on ends it rather than looping. */
+// ponytail: the real limit on how many rows one transfer job takes is unverified; 10,000 keeps + Children's list (each
+// child a row of its own) to a size that's known to work. Raise it once the API's limit is measured.
+export const MAX_CHILDREN = 10_000;
+
+/**
+ * Every direct child's path, a page at a time; a cursor that doesn't move on ends it rather than looping. Refuses an
+ * item with more than MAX_CHILDREN children.
+ */
 async function childPaths(client: SdkClient, env: Env, path: string, signal?: AbortSignal): Promise<string[]> {
   const paths: string[] = [];
   let after: string | null = null;
@@ -99,6 +106,9 @@ async function childPaths(client: SdkClient, env: Env, path: string, signal?: Ab
     signal?.throwIfAborted();
     const children: ChildPage | undefined = (await graphql(client, env, CHILDREN_PAGE_QUERY, { path, first: CHILDREN_PAGE, after }))?.item?.children;
     paths.push(...(children?.nodes ?? []).map((n) => n.path));
+    if (paths.length > MAX_CHILDREN) {
+      throw new Error(`${path} has more than ${num(MAX_CHILDREN)} children, too many for + Children: pick + Everything below for it instead.`);
+    }
     const next: string | null = children?.pageInfo?.hasNextPage ? (children.pageInfo.endCursor ?? null) : null;
     if (!next || next === after) return paths;
     after = next;
@@ -778,6 +788,8 @@ export async function runTransfer(
         }
         signal?.throwIfAborted();
         await saveChunk(client, target, cb, signal, { path, query: { isMedia }, body: blob });
+        // The last target has it: nothing needs the kept copy any more.
+        if (k === targets.length - 1) delete kept[i];
         cb.onProgress(pct((70 * ++copied) / total));
       }, signal);
       done(pct(70));

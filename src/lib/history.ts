@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { isTree } from '@/lib/queue';
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
 import type { DataTree, RunCallbacks, StepStatus } from '@/lib/transfer';
 
@@ -53,8 +54,11 @@ const LIST_QUERY = `query History($path: String!) {
   }
 }`;
 
-// createItem writes to master. Its input goes in as literals, like the lookups in related.ts: `parent` is an ID.
-async function createFolder(client: SdkClient, env: Env, name: string, parent: string, value?: string, sortorder?: number): Promise<string> {
+/**
+ * Creates a Folder-template item on `env`'s master under `parent` (an ID), with `value` as its `__Long description`;
+ * resolves to its ID. The input goes in as literals, like the lookups in related.ts.
+ */
+export async function createFolder(client: SdkClient, env: Env, name: string, parent: string, value?: string, sortorder?: number): Promise<string> {
   const s = JSON.stringify;
   const list = [
     ...(value === undefined ? [] : [`{ name: ${s(FIELD)}, value: ${s(value)} }`]),
@@ -119,10 +123,10 @@ export async function deleteJsonItem(client: SdkClient, env: Env, itemId: string
 /** Adds `entry` to `env`'s history, creating the Content Transfer and History folders the first time. */
 export const addEntry = (client: SdkClient, env: Env, entry: HistoryEntry) => addJsonItem(client, env, 'History', entry.id, entry.at, entry);
 
-/** `env`'s history, newest first. Entries that aren't readable are skipped; no History folder yet is no runs. */
+/** `env`'s history, newest first. Entries that aren't readable are skipped, and so are malformed rows; no History folder yet is no runs. */
 export async function loadHistory(client: SdkClient, env: Env): Promise<HistoryEntry[]> {
   const entries = await listJsonItems<HistoryEntry>(client, env, HISTORY_PATH, (e) => typeof e?.at === 'string' && typeof e.target === 'string' && Array.isArray(e.items));
-  return entries.sort((a, b) => b.at.localeCompare(a.at));
+  return entries.map((e) => ({ ...e, items: e.items.filter(isTree) })).sort((a, b) => b.at.localeCompare(a.at));
 }
 
 /**

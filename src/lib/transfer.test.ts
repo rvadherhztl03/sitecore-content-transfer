@@ -960,6 +960,15 @@ describe('+ Children', () => {
     expect(r.logs).toContainEqual([`Including 2,001 children of ${HOME}.`, 'info']);
   });
 
+  it('refuses an item with more than 10,000 children, suggesting + Everything below', async () => {
+    const names = Array.from({ length: 10 * CHILDREN_PAGE + 1 }, (_, i) => `c${i}`);
+    const { client, calls } = fakeClient(withChildren(names));
+    const r = recorder();
+    expect(await runTransfer(client, { ...OPTS, dataTrees: [ROW] }, r.cb)).toBe(false);
+    expect(r.logs.flat().join('\n')).toContain(`${HOME} has more than 10,000 children, too many for + Children: pick + Everything below for it instead.`);
+    expect(ofKey(calls, 'createContentTransfer')).toEqual([]);
+  });
+
   it('stops paging when the cursor does not move on', async () => {
     const page = { nodes: [{ path: `${HOME}/A` }], pageInfo: { hasNextPage: true, endCursor: 'same' } };
     const { client, calls } = fakeClient({ ...happyHandlers(), [GQL]: () => ({ data: { data: { item: { itemId: '{HOME}', children: page } } } }) });

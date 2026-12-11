@@ -17,8 +17,6 @@ const saved = (over: Partial<SavedTransfer> = {}): SavedTransfer => ({
   targetIds: ['q'],
   targetNames: ['QA'],
   trees: [HOME],
-  backup: true,
-  publish: false,
   ...over,
 });
 
@@ -36,6 +34,13 @@ describe('saved transfers', () => {
     expect(list[0]).toEqual({ ...saved({ id: 'new111', name: 'New', at: '2026-12-02T10:00:00.000Z' }), itemId: expect.any(String) });
     await deleteSaved(client, DEV, list[0].itemId);
     expect((await loadSaved(client, DEV)).map((t) => t.name)).toEqual(['Old']);
+  });
+
+  it('drops malformed rows', async () => {
+    const store = historyStore('ctx-dev');
+    const { client } = fakeClient({ [GQL]: historyReply(store) });
+    await saveTransfer(client, DEV, saved({ trees: [HOME, { itemPath: 3 } as never, null as never] }));
+    expect((await loadSaved(client, DEV))[0].trees).toEqual([HOME]);
   });
 
   it('has none before the first save', async () => {

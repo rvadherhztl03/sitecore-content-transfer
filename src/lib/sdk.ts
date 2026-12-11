@@ -3,7 +3,8 @@ import type { ApplicationContext } from '@sitecore-marketplace-sdk/client';
 
 /**
  * `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one.
- * `role` and `blockAsTarget`: the environment's own settings (src/lib/settings.ts), once read.
+ * `role` and `blockAsTarget`: the environment's own settings (src/lib/settings.ts), once read. `settings`: whether
+ * they're still being read, read, or couldn't be (left out where they aren't read at all).
  */
 export type Env = {
   id: string;
@@ -13,6 +14,7 @@ export type Env = {
   liveContextId?: string;
   role?: EnvKind;
   blockAsTarget?: boolean;
+  settings?: 'loading' | 'done' | 'failed';
 };
 
 /** `timeoutMs`: this request's own timeout, instead of the client's default (the SDK then throws CoreError TIMEOUT). */

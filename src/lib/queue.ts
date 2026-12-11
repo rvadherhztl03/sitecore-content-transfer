@@ -39,6 +39,12 @@ export const labelOf = (options: { value: string; label: string; long?: string }
 /** Last path segment, ignoring a trailing slash; the path itself when there is none. */
 export const nameOf = (path: string): string => path.replace(/\/+$/, '').split('/').pop() || path;
 
+/** Whether `v` is a list row as stored (a draft, a saved transfer, a history entry): path, scope and merge as strings. */
+export const isTree = (v: unknown): v is DataTree => {
+  const t = v as Partial<DataTree> | null;
+  return typeof t?.itemPath === 'string' && typeof t.scope === 'string' && typeof t.mergeStrategy === 'string';
+};
+
 export const newTree = (itemPath: string): DataTree => ({
   itemPath,
   scope: 'ItemAndDescendants',

@@ -1,4 +1,4 @@
-import { HISTORY_PATH } from '@/lib/history';
+import { HISTORY_PATH, createFolder } from '@/lib/history';
 import { graphql, type Env, type EnvKind, type SdkClient } from '@/lib/sdk';
 
 /** An environment's own settings, kept in that environment. `blockAsTarget`: never offered as a place to write to. */
@@ -9,8 +9,6 @@ const APP = HISTORY_PATH.slice(0, HISTORY_PATH.lastIndexOf('/'));
 const MODULES = APP.slice(0, APP.lastIndexOf('/'));
 /** Where each environment keeps its settings: one item, the settings as JSON in its `__Long description`. */
 export const SETTINGS_PATH = `${APP}/Settings`;
-// Sitecore's built-in Folder template, as history.ts uses for its folders and entries.
-const FOLDER = '{A87A00B1-E6DB-45AB-8B54-636FEC3B5523}';
 const FIELD = '__Long description';
 const ROLES: EnvKind[] = ['prod', 'test', 'dev'];
 
@@ -20,47 +18,42 @@ const READ = `query Settings($m: String!, $c: String!, $s: String!) {
   s: item(where: { path: $s, database: "master" }) { itemId d: field(name: "${FIELD}") { value } }
 }`;
 
-/** The settings in `value`, or null when it isn't settings this app wrote. */
-export function parseSettings(value?: string | null): EnvSettings | null {
+// The stored JSON as an object, or {} when it's anything else. JSON recording another environment's id came with a
+// transfer (the settings item sits in the content tree), so it's someone else's: {} too. JSON without an id is accepted.
+function stored(value: string | null | undefined, envId: string): Record<string, unknown> {
   try {
-    const s = JSON.parse(value ?? '');
-    if (!ROLES.includes(s?.role)) return null;
-    return s.blockAsTarget === true ? { role: s.role, blockAsTarget: true } : { role: s.role };
+    const v = JSON.parse(value ?? '');
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+    return v.id !== undefined && v.id !== envId ? {} : v;
   } catch {
-    return null;
+    return {};
   }
+}
+
+/** The settings in `value` for environment `envId`, or null when it isn't settings this app wrote for it. */
+export function parseSettings(value: string | null | undefined, envId: string): EnvSettings | null {
+  const s = stored(value, envId);
+  if (!ROLES.includes(s.role as EnvKind)) return null;
+  return s.blockAsTarget === true ? { role: s.role as EnvKind, blockAsTarget: true } : { role: s.role as EnvKind };
 }
 
 const read = async (client: SdkClient, env: Env) => (await graphql(client, env, READ, { m: MODULES, c: APP, s: SETTINGS_PATH })) ?? {};
 
 /** `env`'s settings, or null when it has none yet. */
 export async function loadSettings(client: SdkClient, env: Env): Promise<EnvSettings | null> {
-  return parseSettings((await read(client, env)).s?.d?.value);
+  return parseSettings((await read(client, env)).s?.d?.value, env.id);
 }
 
-// ponytail: history.ts keeps its createItem helper private (and isn't ours to change), so these two mutations are
-// written here; export createFolder from history.ts and reuse it if a third caller appears.
-const s = JSON.stringify;
-async function create(client: SdkClient, env: Env, name: string, parent: string, value?: string): Promise<string> {
-  const fields = value === undefined ? '' : `, fields: [{ name: ${s(FIELD)}, value: ${s(value)} }]`;
-  const data = await graphql(
-    client,
-    env,
-    `mutation CreateSettingsItem {
-  createItem(input: { name: ${s(name)}, templateId: ${s(FOLDER)}, parent: ${s(parent)}, language: "en"${fields} }) { item { itemId } }
-}`,
-    {},
-  );
-  const id: string | undefined = data?.createItem?.item?.itemId;
-  if (!id) throw new Error(`${name} wasn't created.`);
-  return id;
-}
-
-/** Writes `settings` to `env`'s master: updates its Settings item, or creates it (and the app's folder) the first time. */
-export async function saveSettings(client: SdkClient, env: Env, settings: EnvSettings): Promise<void> {
+/**
+ * Writes `change` to `env`'s master and resolves to the settings now there: reads the Settings item's JSON and changes
+ * only the fields in `change` (so a change someone else saved meanwhile is kept), recording `env`'s id; creates the item
+ * (and the app's folder) the first time.
+ */
+export async function saveSettings(client: SdkClient, env: Env, change: Partial<EnvSettings>): Promise<EnvSettings | null> {
   const found = await read(client, env);
-  const value = JSON.stringify(settings);
+  const value = JSON.stringify({ ...stored(found.s?.d?.value, env.id), ...change, id: env.id });
   if (found.s?.itemId) {
+    const s = JSON.stringify;
     await graphql(
       client,
       env,
@@ -69,9 +62,10 @@ export async function saveSettings(client: SdkClient, env: Env, settings: EnvSet
 }`,
       {},
     );
-    return;
+  } else {
+    if (!found.m?.itemId) throw new Error(`${MODULES} wasn't found.`);
+    const app = found.c?.itemId ?? (await createFolder(client, env, 'Content Transfer', found.m.itemId));
+    await createFolder(client, env, 'Settings', app, value);
   }
-  if (!found.m?.itemId) throw new Error(`${MODULES} wasn't found.`);
-  const app = found.c?.itemId ?? (await create(client, env, 'Content Transfer', found.m.itemId));
-  await create(client, env, 'Settings', app, value);
+  return parseSettings(value, env.id);
 }

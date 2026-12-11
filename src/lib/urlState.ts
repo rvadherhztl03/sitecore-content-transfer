@@ -1,3 +1,4 @@
+import { isTree } from '@/lib/queue';
 import type { SdkClient } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 
@@ -43,7 +44,7 @@ export function readDraft(sourceId: string | undefined): DataTree[] {
   if (!sourceId) return [];
   try {
     const v = JSON.parse(localStorage.getItem(draftKey(sourceId)) ?? '[]');
-    return Array.isArray(v) ? v.filter((t) => typeof t?.itemPath === 'string' && typeof t.scope === 'string' && typeof t.mergeStrategy === 'string') : [];
+    return Array.isArray(v) ? v.filter(isTree) : [];
   } catch {
     return [];
   }

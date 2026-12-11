@@ -1,12 +1,17 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { MERGES, SCOPES, labelOf, mergeTrees, mergesFor, nameOf, newTree, parseQueueFile, parseQueueJson, queueJson, withScope } from '@/lib/queue';
+import { MERGES, SCOPES, isTree, labelOf, mergeTrees, mergesFor, nameOf, newTree, parseQueueFile, parseQueueJson, queueJson, withScope } from '@/lib/queue';
 import type { DataTree } from '@/lib/transfer';
 
 // A module file with the given includes.
 const moduleFile = (...includes: object[]) => JSON.stringify({ namespace: 'Project', items: { includes } });
 
 describe('queue', () => {
+  it('isTree accepts a row with a path, scope and merge, and nothing else', () => {
+    expect(isTree(newTree('/a'))).toBe(true);
+    for (const v of [null, 'x', {}, { itemPath: '/a', scope: 'SingleItem' }, { itemPath: 1, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' }]) expect(isTree(v)).toBe(false);
+  });
+
   it('uses the plain-language labels', () => {
     expect(SCOPES).toEqual([
       { value: 'SingleItem', label: 'This item', long: 'This item only' },

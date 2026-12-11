@@ -1,8 +1,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { FakeReply } from '@/test/fakeClient';
 
-/** Whether a GraphQL call is one of the environment settings' queries or mutations (src/lib/settings.ts). */
-export const isSettings = (p: any) => typeof p?.body?.query === 'string' && /^(query Settings|mutation (Create|Update)SettingsItem)/.test(p.body.query);
+/**
+ * Whether a GraphQL call is one of the environment settings' own query or update (src/lib/settings.ts). Creating the
+ * items goes through history.ts's createFolder, which historyReply answers too.
+ */
+export const isSettings = (p: any) => typeof p?.body?.query === 'string' && /^(query Settings|mutation UpdateSettingsItem)/.test(p.body.query);
 
 const literal = (query: string, key: string) => JSON.parse(query.match(new RegExp(`${key}: ("(?:[^"\\\\]|\\\\.)*")`))![1]);
 
@@ -14,7 +17,7 @@ export const settingsReply = (store: Record<string, { id: string; value?: string
     it.value = literal(query, 'value');
     return { data: { data: { updateItem: { item: { itemId: it.id } } } } };
   }
-  if (query.startsWith('mutation CreateSettingsItem')) {
+  if (query.startsWith('mutation Create')) {
     const parent = Object.keys(store).find((k) => store[k].id === literal(query, 'parent'))!;
     const id = `id-${Object.keys(store).length}`;
     store[`${parent}/${literal(query, 'name')}`] = { id, value: query.includes('fields:') ? literal(query, 'value') : undefined };
