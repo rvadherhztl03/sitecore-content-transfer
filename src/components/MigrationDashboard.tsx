@@ -34,6 +34,15 @@ function withoutSecrets(obj: object, secretKeys: string[]): Record<string, unkno
 	return Object.fromEntries(Object.entries(obj).filter(([k]) => !secretKeys.includes(k)));
 }
 
+// Storage can be blocked (the access throws): that reads as nothing saved.
+function readStored(key: string): string | null {
+	try {
+		return localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
 const hasSecrets = (obj: object, secretKeys: string[]) => secretKeys.some((k) => k in obj);
 
 // An item as a queue JSON file or a package's metadata JSON lists it; both casings occur.
@@ -194,7 +203,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 
 	// Load credentials on mount
 	useEffect(() => {
-		const saved = localStorage.getItem(CREDENTIALS_KEY);
+		const saved = readStored(CREDENTIALS_KEY);
 		if (saved) {
 			try {
 				const creds = JSON.parse(saved);
@@ -220,7 +229,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 		}
 
 		// Load connection profiles on mount
-		const savedProfiles = localStorage.getItem(PROFILES_KEY);
+		const savedProfiles = readStored(PROFILES_KEY);
 		if (savedProfiles) {
 			try {
 				const parsed: ConnectionProfile[] = JSON.parse(savedProfiles);
@@ -236,7 +245,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 
 	// Change detection logic
 	useEffect(() => {
-		const saved = localStorage.getItem(CREDENTIALS_KEY);
+		const saved = readStored(CREDENTIALS_KEY);
 		if (!saved) {
 			setIsModified(false);
 			return;

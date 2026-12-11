@@ -259,6 +259,21 @@ describe('MigrationDashboard', () => {
     expect(screen.getByPlaceholderText('Source OAuth Client Secret...')).toHaveValue('new-secret');
   });
 
+  it('opens with nothing saved when storage is blocked', () => {
+    Object.defineProperty(window, 'localStorage', {
+      value: {
+        getItem: () => {
+          throw new Error('SecurityError');
+        },
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      writable: true,
+    });
+    render(<MigrationDashboard />);
+    expect(screen.getByPlaceholderText('https://source-cm-host.com')).toHaveValue('');
+  });
+
   it('swaps source and target connection credentials when Swap button is clicked', () => {
     render(<MigrationDashboard />);
 
