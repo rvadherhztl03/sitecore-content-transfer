@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { SelectionQueue } from '@/components/transfer/SelectionQueue';
 import { newTree } from '@/lib/queue';
@@ -143,7 +143,7 @@ describe('SelectionQueue', () => {
 
   it('loads a Sitecore CLI module file and says what it skipped or approximated', async () => {
     const onChange = setup([]);
-    const module = {
+    const moduleFile = {
       namespace: 'Project',
       items: {
         includes: [
@@ -155,7 +155,7 @@ describe('SelectionQueue', () => {
         ],
       },
     };
-    const file = new File([JSON.stringify(module)], 'Project.module.json', { type: 'application/json' });
+    const file = new File([JSON.stringify(moduleFile)], 'Project.module.json', { type: 'application/json' });
     fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
     await vi.waitFor(() =>
       expect(onChange).toHaveBeenCalledWith([
@@ -165,7 +165,7 @@ describe('SelectionQueue', () => {
       ]),
     );
     expect(await screen.findByRole('status')).toHaveTextContent(
-      'Loaded 3 items from Project.module.json. Skipped 2 (ignored, not in master or not valid). 1 had rules, so its whole tree was added. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
+      'Loaded 3 items from Project.module.json. Skipped 2 (ignored, not in master or not valid). Rules ignore /sitecore/content/Acme/Data, but it is inside a tree that is added (the API can\'t leave part of a tree out): narrow the row that brings it before you transfer. 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
     );
   });
 
@@ -211,5 +211,40 @@ describe('SelectionQueue', () => {
     for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled();
     expect(screen.getByLabelText('If /a exists')).toBeDisabled();
     expect(screen.getByLabelText('If /b exists')).toBeDisabled();
+  });
+
+  describe('Save as transfer…', () => {
+    it('is only offered with onSaveAs, and needs a list', () => {
+      setup();
+      expect(screen.queryByRole('button', { name: 'Save as transfer…' })).not.toBeInTheDocument();
+      cleanup();
+      render(<SelectionQueue trees={[]} onChange={vi.fn()} onSaveAs={vi.fn()} />);
+      expect(screen.getByRole('button', { name: 'Save as transfer…' })).toBeDisabled();
+    });
+
+    it('asks for a name, saves it and says where to find it; Cancel closes the prompt', async () => {
+      const onSaveAs = vi.fn(async () => {});
+      render(<SelectionQueue trees={TREES} onChange={vi.fn()} onSaveAs={onSaveAs} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Save as transfer…' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.queryByLabelText('Transfer name')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Save as transfer…' }));
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+      fireEvent.change(screen.getByLabelText('Transfer name'), { target: { value: '  Weekly news ' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await screen.findByText('Saved “Weekly news”. Open it from Saved transfers on Home.')).toBeInTheDocument();
+      expect(onSaveAs).toHaveBeenCalledWith('Weekly news');
+      expect(screen.queryByLabelText('Transfer name')).not.toBeInTheDocument();
+    });
+
+    it('keeps the prompt open and says why when saving fails', async () => {
+      render(<SelectionQueue trees={TREES} onChange={vi.fn()} onSaveAs={() => Promise.reject(new Error('Access denied'))} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Save as transfer…' }));
+      fireEvent.change(screen.getByLabelText('Transfer name'), { target: { value: 'News' } });
+      fireEvent.submit(screen.getByLabelText('Transfer name'));
+      expect(await screen.findByText('Couldn\'t save “News”: Access denied')).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled());
+      expect(screen.getByLabelText('Transfer name')).toHaveValue('News');
+    });
   });
 });

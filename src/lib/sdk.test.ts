@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import { SdkError, call, envKind, envLabel, fetchChildren, fetchItemId, graphql, toEnvs } from '@/lib/sdk';
 import { fakeClient } from '@/test/fakeClient';
 
+// Partial application contexts: only the fields toEnvs reads.
+const asCtx = (c: object) => c as Parameters<typeof toEnvs>[0];
+
 const DEV = { id: 'r1', name: 'Dev', contextId: 'p1' };
 const ENTRIES = [
   { resourceId: 'r1', tenantDisplayName: 'Dev', context: { preview: 'p1', live: 'l1' } },
@@ -15,14 +18,14 @@ const ENVS = [
 
 describe('toEnvs', () => {
   it('maps resourceAccess to envs', () => {
-    expect(toEnvs({ resourceAccess: ENTRIES } as any)).toEqual(ENVS);
+    expect(toEnvs(asCtx({ resourceAccess: ENTRIES }))).toEqual(ENVS);
   });
   it('skips entries without a context id', () => {
     const ctx = { resourceAccess: [{ resourceId: 'r1', context: { preview: '', live: 'l1' } }] };
-    expect(toEnvs(ctx as any)).toEqual([]);
+    expect(toEnvs(asCtx(ctx))).toEqual([]);
   });
   it('falls back to deprecated resources', () => {
-    expect(toEnvs({ resources: ENTRIES } as any)).toEqual(ENVS);
+    expect(toEnvs(asCtx({ resources: ENTRIES }))).toEqual(ENVS);
   });
   it('uses tenantId so environments sharing a resourceId stay distinct', () => {
     const ctx = {
@@ -31,18 +34,18 @@ describe('toEnvs', () => {
         { resourceId: 'xmcloud', tenantId: 't2', tenantDisplayName: 'Acme / qa', tenantName: 'acme-qa', context: { preview: 'p2' } },
       ],
     };
-    const envs = toEnvs(ctx as any);
+    const envs = toEnvs(asCtx(ctx));
     expect(envs.map((e) => e.id)).toEqual(['t1', 't2']);
     expect(envs.map((e) => e.name)).toEqual(['Acme / dev', 'Acme / qa']);
     expect(envs.map((e) => e.tenantName)).toEqual(['acme-dev', 'acme-qa']);
   });
   it('falls back to the context id without a tenantId', () => {
     const ctx = { resourceAccess: [{ resourceId: 'xmcloud', context: { preview: 'p1' } }] };
-    expect(toEnvs(ctx as any)[0].id).toBe('p1');
+    expect(toEnvs(asCtx(ctx))[0].id).toBe('p1');
   });
   it('leaves out the live context id when there is none', () => {
     const ctx = { resourceAccess: [{ resourceId: 'xmcloud', context: { preview: 'p1' } }] };
-    expect(toEnvs(ctx as any)[0]).not.toHaveProperty('liveContextId');
+    expect(toEnvs(asCtx(ctx))[0]).not.toHaveProperty('liveContextId');
   });
   it('tells apart environments with the same display name', () => {
     const ctx = {
@@ -52,7 +55,7 @@ describe('toEnvs', () => {
         { resourceId: 'r3', tenantDisplayName: 'QA', context: { preview: 'p3' } },
       ],
     };
-    expect(toEnvs(ctx as any).map((e) => e.name)).toEqual(['Acme (acme-dev)', 'Acme (r2)', 'QA']);
+    expect(toEnvs(asCtx(ctx)).map((e) => e.name)).toEqual(['Acme (acme-dev)', 'Acme (r2)', 'QA']);
   });
   it('tells apart same-named environments by tenantId when there is no tenantName', () => {
     const ctx = {
@@ -61,7 +64,7 @@ describe('toEnvs', () => {
         { resourceId: 'xmcloud', tenantId: 't2', tenantDisplayName: 'X', context: { preview: 'p2' } },
       ],
     };
-    expect(toEnvs(ctx as any).map((e) => e.name)).toEqual(['X (t1)', 'X (t2)']);
+    expect(toEnvs(asCtx(ctx)).map((e) => e.name)).toEqual(['X (t1)', 'X (t2)']);
   });
 });
 
@@ -116,6 +119,19 @@ describe('envLabel', () => {
   });
 });
 
+describe('configured role', () => {
+  const env = (name: string, role: 'prod' | 'test' | 'dev') => ({ id: 'i', name, contextId: 'c', role });
+  it('overrides the name guess in envKind', () => {
+    expect(envKind(env('Acme Production', 'test'))).toBe('test');
+    expect(envKind(env('Content hub', 'prod'))).toBe('prod');
+  });
+  it("keeps the name's label when it agrees with the role, and names the role when it doesn't", () => {
+    expect(envLabel(env('acme-uat', 'test'))).toBe('UAT');
+    expect(envLabel(env('Acme Production', 'dev'))).toBe('Dev');
+    expect(envLabel(env('Content hub', 'prod'))).toBe('Prod');
+  });
+});
+
 describe('call', () => {
   const START = 'xmc.contentTransfer.completeChunkSetTransfer';
 
@@ -128,6 +144,23 @@ describe('call', () => {
     });
     expect(res.data).toEqual({ ok: 1 });
     expect(res.response?.status).toBe(200);
+  });
+
+  it('passes a timeout on to the SDK only when given one', async () => {
+    const { client, calls } = fakeClient({ [START]: () => ({}) });
+    await call(client, DEV, 'mutate', START, {}, 30_000);
+    await call(client, DEV, 'mutate', START);
+    expect(calls.map((c) => c.timeoutMs)).toEqual([30_000, undefined]);
+  });
+
+  it("keeps the SDK's error code when the request got no HTTP answer", async () => {
+    const timeout = () => {
+      throw Object.assign(new Error('[client SDK] Request timed out'), { code: 'TIMEOUT' });
+    };
+    for (const kind of ['query', 'mutate'] as const) {
+      const err = await call(fakeClient({ [START]: timeout }).client, DEV, kind, START).catch((e) => e);
+      expect(err).toMatchObject({ message: '[client SDK] Request timed out', code: 'TIMEOUT', status: undefined });
+    }
   });
 
   it('unwraps query results', async () => {

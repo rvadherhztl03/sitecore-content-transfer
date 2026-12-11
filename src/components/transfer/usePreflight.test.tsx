@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { usePreflights, type Preflight } from '@/components/transfer/usePreflight';
+import { useDrift, usePreflights, type Preflight } from '@/components/transfer/usePreflight';
 import type { Env } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 import { fakeClient, preflightReply, relatedReply, type FakeReply } from '@/test/fakeClient';
@@ -166,5 +166,55 @@ describe('usePreflights recheck', () => {
       await rechecked;
     });
     expect(done(result.current![QA.id])?.unapproved).toEqual([{ itemPath: NEWS, state: 'Draft' }]);
+  });
+
+  it('checks afresh when the same list comes back after a pause (Try again), never showing the old result', async () => {
+    const { client, state } = world();
+    const { result, rerender } = hook(client, [QA], [row(HOME)]);
+    await settled(result, QA);
+    rerender({ trees: [] });
+    expect(result.current).toBeUndefined();
+    state.gates[HOME] = new Promise<void>(() => {});
+    rerender({ trees: [row(HOME)] });
+    expect(result.current).toEqual({ [QA.id]: { status: 'checking' } });
+  });
+});
+
+describe('useDrift', () => {
+  const seen = (rev: string): Preflight => ({
+    status: 'done',
+    checks: new Map([[HOME, { itemPath: HOME, onSource: true, onTarget: 'same', missingParents: [], otherParents: [], deleted: [], targetId: 'h', targetRevision: rev }]]),
+  });
+  const target = (rev: string | null) =>
+    fakeClient({ [GQL]: () => (rev === null ? { status: 500 } : { data: { data: { p0: { itemId: 'h', r: { value: rev } } } } }) });
+
+  it('blocks when a picked item changed since the check, until that check is replaced', async () => {
+    const { client, calls } = target('r2');
+    const { result } = renderHook(() => useDrift(client));
+    const preflights = { [QA.id]: seen('r1') };
+    let ok!: boolean;
+    await act(async () => {
+      ok = await result.current.pass(preflights, [QA]);
+    });
+    expect(ok).toBe(false);
+    expect(calls[0].params.body.query).toMatch(/^query Drift/);
+    expect(result.current.found(preflights)).toEqual({ [QA.id]: [{ itemPath: HOME, change: 'edited' }] });
+    // A new check (Re-run checks) takes the list away.
+    expect(result.current.found({ [QA.id]: seen('r2') })).toEqual({});
+    expect(result.current.checking).toBe(false);
+  });
+
+  it('passes when nothing changed, when the check never finished, and when the target cannot be read', async () => {
+    for (const [rev, preflight] of [['r1', seen('r1')], ['r9', { status: 'checking' }], [null, seen('r1')]] as const) {
+      const { client, calls } = target(rev);
+      const { result } = renderHook(() => useDrift(client));
+      let ok!: boolean;
+      await act(async () => {
+        ok = await result.current.pass({ [QA.id]: preflight as Preflight }, [QA]);
+      });
+      expect(ok).toBe(true);
+      expect(calls).toHaveLength(preflight.status === 'done' ? 1 : 0);
+      expect(result.current.found({ [QA.id]: preflight as Preflight })).toEqual({});
+    }
   });
 });

@@ -1,5 +1,15 @@
 // vitest.setup.ts
 import '@testing-library/jest-dom';
+import { afterEach } from 'vitest';
+
+// Flow keeps the unsent list in localStorage: each test starts without one.
+afterEach(() => {
+  try {
+    localStorage.clear();
+  } catch {
+    // No storage in this environment.
+  }
+});
 
 // Mock window.parent since it's used by the SDK and may throw in jsdom
 if (typeof window !== 'undefined') {

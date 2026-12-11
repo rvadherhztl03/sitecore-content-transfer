@@ -467,15 +467,16 @@ describe('RunView restore', () => {
     expect(screen.queryByRole('group', { name: QUESTION })).not.toBeInTheDocument();
   });
 
-  it('a production target needs the checkbox before Restore now, every time it asks', () => {
+  it('a production target needs its name typed before Restore now, every time it asks', () => {
     done('transfer', { targets: [PROD], backups: [{ target: PROD, onDownload: vi.fn(), onRestore: vi.fn() }] });
     const ask = () => fireEvent.click(screen.getByRole('button', { name: 'Restore Acme · Production' }));
     ask();
     expect(screen.getByRole('button', { name: 'Restore now' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme · Production' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · Production to confirm' }), { target: { value: 'Acme · Production' } });
     expect(screen.getByRole('button', { name: 'Restore now' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Keep as is' }));
     ask();
+    expect(screen.getByRole('textbox', { name: 'Type Acme · Production to confirm' })).toHaveValue('');
     expect(screen.getByRole('button', { name: 'Restore now' })).toBeDisabled();
   });
 

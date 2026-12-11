@@ -24,6 +24,44 @@ export interface ConnectionProfile {
 	envType: "local" | "dev" | "qa" | "uat" | "prod";
 }
 
+const CREDENTIALS_KEY = "sitecore_sync_credentials";
+const PROFILES_KEY = "sitecore_sync_profiles";
+const CREDENTIAL_SECRET_KEYS = ["sourceClientSecret", "targetClientSecret"];
+const PROFILE_SECRET_KEYS = ["clientSecret"];
+
+// Client secrets live in memory only: everything written to localStorage goes through this.
+function withoutSecrets(obj: object, secretKeys: string[]): Record<string, unknown> {
+	return Object.fromEntries(Object.entries(obj).filter(([k]) => !secretKeys.includes(k)));
+}
+
+// Storage can be blocked (the access throws): that reads as nothing saved.
+function readStored(key: string): string | null {
+	try {
+		return localStorage.getItem(key);
+	} catch {
+		return null;
+	}
+}
+
+const hasSecrets = (obj: object, secretKeys: string[]) => secretKeys.some((k) => k in obj);
+
+// An item as a queue JSON file or a package's metadata JSON lists it; both casings occur.
+type PackageItem = {
+	path?: string;
+	ItemPath?: string;
+	id?: string;
+	ItemId?: string;
+	scope?: string;
+	Scope?: string;
+	strategy?: string;
+	mergeStrategy?: string;
+	MergeStrategy?: string;
+};
+
+type VerifiedItem = { path: string; id: string; scope?: string; mergeStrategy?: string };
+
+const isSelected = (selectedPaths: string[]) => (item: PackageItem) => selectedPaths.includes((item.path || item.ItemPath) ?? "");
+
 interface StepState {
 	label: string;
 	description: string;
@@ -142,7 +180,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 	const [hasAnalyzed, setHasAnalyzed] = useState(false);
 	const [showVerifyModal, setShowVerifyModal] = useState(false);
 	const [showAuthErrorModal, setShowAuthErrorModal] = useState(false);
-	const [verifiedItems, setVerifiedItems] = useState<{ path: string; id: string; scope?: string; mergeStrategy?: string }[]>([]);
+	const [verifiedItems, setVerifiedItems] = useState<VerifiedItem[]>([]);
 
 	// Credentials Persistence States
 	const [hasConsent, setHasConsent] = useState(false);
@@ -165,19 +203,21 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 
 	// Load credentials on mount
 	useEffect(() => {
-		const saved = localStorage.getItem("sitecore_sync_credentials");
+		const saved = readStored(CREDENTIALS_KEY);
 		if (saved) {
 			try {
 				const creds = JSON.parse(saved);
+				// Older versions stored client secrets in plain text: wipe them, never load them.
+				if (hasSecrets(creds, CREDENTIAL_SECRET_KEYS)) {
+					localStorage.setItem(CREDENTIALS_KEY, JSON.stringify(withoutSecrets(creds, CREDENTIAL_SECRET_KEYS)));
+				}
 				if (creds.sourceHost) setSourceHost(creds.sourceHost);
 				if (creds.sourceClientId) setSourceClientId(creds.sourceClientId);
-				if (creds.sourceClientSecret) setSourceClientSecret(creds.sourceClientSecret);
 				if (creds.sourceAuthority) setSourceAuthority(creds.sourceAuthority);
 				if (creds.sourceAudience) setSourceAudience(creds.sourceAudience);
 
 				if (creds.targetHost) setTargetHost(creds.targetHost);
 				if (creds.targetClientId) setTargetClientId(creds.targetClientId);
-				if (creds.targetClientSecret) setTargetClientSecret(creds.targetClientSecret);
 				if (creds.targetAuthority) setTargetAuthority(creds.targetAuthority);
 				if (creds.targetAudience) setTargetAudience(creds.targetAudience);
 
@@ -189,10 +229,14 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 		}
 
 		// Load connection profiles on mount
-		const savedProfiles = localStorage.getItem("sitecore_sync_profiles");
+		const savedProfiles = readStored(PROFILES_KEY);
 		if (savedProfiles) {
 			try {
-				setProfiles(JSON.parse(savedProfiles));
+				const parsed: ConnectionProfile[] = JSON.parse(savedProfiles);
+				if (parsed.some((p) => hasSecrets(p, PROFILE_SECRET_KEYS))) {
+					localStorage.setItem(PROFILES_KEY, JSON.stringify(parsed.map((p) => withoutSecrets(p, PROFILE_SECRET_KEYS))));
+				}
+				setProfiles(parsed.map((p) => ({ ...p, clientSecret: "" })));
 			} catch (e) {
 				console.error("Failed to parse saved connection profiles", e);
 			}
@@ -201,7 +245,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 
 	// Change detection logic
 	useEffect(() => {
-		const saved = localStorage.getItem("sitecore_sync_credentials");
+		const saved = readStored(CREDENTIALS_KEY);
 		if (!saved) {
 			setIsModified(false);
 			return;
@@ -211,20 +255,18 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 			const isDifferent =
 				sourceHost !== (creds.sourceHost || "") ||
 				sourceClientId !== (creds.sourceClientId || "") ||
-				sourceClientSecret !== (creds.sourceClientSecret || "") ||
 				sourceAuthority !== (creds.sourceAuthority || "") ||
 				sourceAudience !== (creds.sourceAudience || "") ||
 				targetHost !== (creds.targetHost || "") ||
 				targetClientId !== (creds.targetClientId || "") ||
-				targetClientSecret !== (creds.targetClientSecret || "") ||
 				targetAuthority !== (creds.targetAuthority || "") ||
 				targetAudience !== (creds.targetAudience || "");
 
 			setIsModified(isDifferent);
-		} catch (e) {
+		} catch {
 			setIsModified(false);
 		}
-	}, [sourceHost, sourceClientId, sourceClientSecret, sourceAuthority, sourceAudience, targetHost, targetClientId, targetClientSecret, targetAuthority, targetAudience]);
+	}, [sourceHost, sourceClientId, sourceAuthority, sourceAudience, targetHost, targetClientId, targetAuthority, targetAudience]);
 
 	// Auto scroll logging terminal
 	useEffect(() => {
@@ -262,7 +304,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 				const text = event.target?.result as string;
 				const parsed = JSON.parse(text);
 
-				let treesToLoad: any[] = [];
+				let treesToLoad: PackageItem[] = [];
 				if (Array.isArray(parsed)) {
 					treesToLoad = parsed;
 				} else if (parsed.dataTrees && Array.isArray(parsed.dataTrees)) {
@@ -274,11 +316,11 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 				}
 
 				const validatedTrees = treesToLoad
-					.filter((item: any) => item.path || item.ItemPath)
-					.map((item: any) => ({
-						ItemPath: item.path || item.ItemPath,
-						Scope: item.scope || item.Scope || "ItemAndDescendants",
-						MergeStrategy: item.strategy || item.MergeStrategy || "OverrideExistingTree"
+					.filter((item) => item.path || item.ItemPath)
+					.map((item): DataTree => ({
+						ItemPath: (item.path || item.ItemPath) as string,
+						Scope: (item.scope || item.Scope || "ItemAndDescendants") as DataTree["Scope"],
+						MergeStrategy: (item.strategy || item.MergeStrategy || "OverrideExistingTree") as DataTree["MergeStrategy"],
 					}));
 
 				if (validatedTrees.length === 0) {
@@ -316,44 +358,24 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 			}),
 		);
 	};
-	const saveCredentials = () => {
-		if (!hasConsent) return;
-		const creds = {
-			sourceHost,
-			sourceClientId,
-			sourceClientSecret,
-			sourceAuthority,
-			sourceAudience,
-			targetHost,
-			targetClientId,
-			targetClientSecret,
-			targetAuthority,
-			targetAudience,
-		};
-		localStorage.setItem("sitecore_sync_credentials", JSON.stringify(creds));
+	// Client secrets are deliberately left out: they stay in memory for this session only.
+	const persistCredentials = () => {
+		const creds = { sourceHost, sourceClientId, sourceAuthority, sourceAudience, targetHost, targetClientId, targetAuthority, targetAudience };
+		localStorage.setItem(CREDENTIALS_KEY, JSON.stringify(creds));
 		setIsSaved(true);
 		setIsModified(false);
-		addLog("Connection credentials saved successfully to LocalStorage. 💾", "success");
+	};
+
+	const saveCredentials = () => {
+		if (!hasConsent) return;
+		persistCredentials();
+		addLog("Connection settings saved to LocalStorage (client secrets are kept in memory only). 💾", "success");
 	};
 
 	const updateCredentials = () => {
 		if (!hasConsent) return;
-		const creds = {
-			sourceHost,
-			sourceClientId,
-			sourceClientSecret,
-			sourceAuthority,
-			sourceAudience,
-			targetHost,
-			targetClientId,
-			targetClientSecret,
-			targetAuthority,
-			targetAudience,
-		};
-		localStorage.setItem("sitecore_sync_credentials", JSON.stringify(creds));
-		setIsSaved(true);
-		setIsModified(false);
-		addLog("Connection credentials updated successfully in LocalStorage. 💾", "success");
+		persistCredentials();
+		addLog("Connection settings updated in LocalStorage (client secrets are kept in memory only). 💾", "success");
 	};
 
 	const swapCredentials = () => {
@@ -401,15 +423,18 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 			addLog(`Created connection profile: ${fullProfile.name} 💾`, "success");
 		}
 		setProfiles(updated);
-		localStorage.setItem("sitecore_sync_profiles", JSON.stringify(updated));
+		persistProfiles(updated);
 	};
+
+	const persistProfiles = (list: ConnectionProfile[]) =>
+		localStorage.setItem(PROFILES_KEY, JSON.stringify(list.map((p) => withoutSecrets(p, PROFILE_SECRET_KEYS))));
 
 	const deleteProfile = (id: string) => {
 		const targetProfile = profiles.find((p) => p.id === id);
 		const name = targetProfile ? targetProfile.name : "Unknown";
 		const updated = profiles.filter((p) => p.id !== id);
 		setProfiles(updated);
-		localStorage.setItem("sitecore_sync_profiles", JSON.stringify(updated));
+		persistProfiles(updated);
 		addLog(`Deleted connection profile: ${name} ❌`, "warning");
 	};
 
@@ -470,7 +495,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 		});
 	};
 
-	const analyzeLocalPackage = async (file: File): Promise<{ paths: string[]; verifiedItems: any[] }> => {
+	const analyzeLocalPackage = async (file: File): Promise<{ paths: string[]; verifiedItems: VerifiedItem[] }> => {
 		return new Promise((resolve, reject) => {
 			const reader = new FileReader();
 
@@ -480,7 +505,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 						const buffer = e.target?.result as ArrayBuffer;
 						const zip = await JSZip.loadAsync(buffer);
 						const paths: string[] = [];
-						const verifiedItems: any[] = [];
+						const verifiedItems: VerifiedItem[] = [];
 
 						// Find any .json file anywhere in the zip
 						let projectFile = null;
@@ -494,7 +519,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 						if (projectFile) {
 							const metadataText = await projectFile.async("text");
 							const metadata = JSON.parse(metadataText);
-							let itemArray: any[] = [];
+							let itemArray: PackageItem[] = [];
 							if (Array.isArray(metadata)) {
 								itemArray = metadata;
 							} else if (metadata.items && Array.isArray(metadata.items)) {
@@ -509,7 +534,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 							}
 
 							if (itemArray.length > 0) {
-								itemArray.forEach((item: any) => {
+								itemArray.forEach((item) => {
 									const itemPath = item.path || item.ItemPath;
 									if (itemPath) {
 										paths.push(itemPath);
@@ -627,15 +652,15 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 			let metadata = JSON.parse(metadataText);
 
 			if (Array.isArray(metadata)) {
-				metadata = metadata.filter((item: any) => selectedPaths.includes(item.path || item.ItemPath));
+				metadata = metadata.filter(isSelected(selectedPaths));
 			} else if (metadata.items && Array.isArray(metadata.items)) {
-				metadata.items = metadata.items.filter((item: any) => selectedPaths.includes(item.path || item.ItemPath));
+				metadata.items = metadata.items.filter(isSelected(selectedPaths));
 			} else if (metadata.dataTrees && Array.isArray(metadata.dataTrees)) {
-				metadata.dataTrees = metadata.dataTrees.filter((item: any) => selectedPaths.includes(item.path || item.ItemPath));
+				metadata.dataTrees = metadata.dataTrees.filter(isSelected(selectedPaths));
 			} else if (metadata && typeof metadata === "object") {
 				const arrayKey = Object.keys(metadata).find((key) => Array.isArray(metadata[key]));
 				if (arrayKey) {
-					metadata[arrayKey] = metadata[arrayKey].filter((item: any) => selectedPaths.includes(item.path || item.ItemPath));
+					metadata[arrayKey] = metadata[arrayKey].filter(isSelected(selectedPaths));
 				}
 			}
 
@@ -669,7 +694,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 				if (res.ok) {
 					const children = await res.json();
 					if (Array.isArray(children)) {
-						children.forEach((child: any) => {
+						children.forEach((child: { path: string; hasChildren?: boolean }) => {
 							descendants.push(child.path);
 							if (child.hasChildren) {
 								queue.push(child.path);
@@ -1100,7 +1125,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 											{dataTrees.length === 0 ? (
 												<tr>
 													<td colSpan={4} className='px-3 py-4 text-center text-zinc-400 italic'>
-														No active path nodes configured. Use tree explorer above or click "Add Node" button to initialize queue.
+														No active path nodes configured. Use tree explorer above or click &quot;Add Node&quot; button to initialize queue.
 													</td>
 												</tr>
 											) : (
@@ -1353,7 +1378,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 											<span className='font-bold'>Note:</span>
 										</div>
 										<span>
-											Saving credentials stores them as plain text in your browser's LocalStorage. Only check this option on trusted personal devices.
+											Saving stores hosts, client IDs and auth settings in your browser&apos;s LocalStorage. Client secrets are never saved: re-enter them each session.
 										</span>
 									</div>
 								</div>
@@ -1366,7 +1391,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 											onChange={(e) => {
 												setHasConsent(e.target.checked);
 												if (!e.target.checked) {
-													localStorage.removeItem("sitecore_sync_credentials");
+													localStorage.removeItem(CREDENTIALS_KEY);
 													setIsSaved(false);
 													setIsModified(false);
 												}
@@ -1666,7 +1691,7 @@ export default function MigrationDashboard({ initialItemPath, title = "Sitecore 
 									<label className='text-[0.65rem] font-bold text-zinc-500 uppercase tracking-wider block mb-1'>Environment Type</label>
 									<select
 										value={editingProfile?.envType || "dev"}
-										onChange={(e) => setEditingProfile((prev) => ({ ...prev, envType: e.target.value as any }))}
+										onChange={(e) => setEditingProfile((prev) => ({ ...prev, envType: e.target.value as ConnectionProfile["envType"] }))}
 										className='w-full px-2.5 py-1.5 bg-white border border-[#ECE6E1] rounded-lg text-xs focus:outline-none focus:border-zinc-900'
 									>
 										<option value='local'>Local / Docker</option>

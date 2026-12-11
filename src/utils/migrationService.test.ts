@@ -2,13 +2,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { MigrationService, MigrationConfig, DataTree } from './migrationService';
 
+type MockCallbacks = Record<'onLog' | 'onProgress' | 'onStepChange', ReturnType<typeof vi.fn>>;
+// triggerBrowserDownload is private; tests stub it so no real download starts.
+const withDownload = (s: MigrationService) => s as unknown as { triggerBrowserDownload: (blob: Blob, name: string) => void };
+
 describe('MigrationService', () => {
   let config: MigrationConfig;
-  let callbacks: {
-    onLog: any;
-    onProgress: any;
-    onStepChange: any;
-  };
+  let callbacks: MockCallbacks;
 
   beforeEach(() => {
     config = {
@@ -246,13 +246,13 @@ describe('MigrationService', () => {
       targetClientSecret: 'tgt-client-secret',
       targetAuthority: 'https://auth-tgt-test.com',
       targetAudience: 'https://api-tgt-test.com',
-      dataTrees: [{ ItemPath: '/sitecore/content/Home', Scope: 'ItemAndDescendants', MergeStrategy: 'OverrideExistingTree' }] as any[],
+      dataTrees: [{ ItemPath: '/sitecore/content/Home', Scope: 'ItemAndDescendants', MergeStrategy: 'OverrideExistingTree' }] as DataTree[],
       database: 'master',
       transferId: 'test-transfer-id-123',
       demoMode: false
     };
 
-    let callbacks: any;
+    let callbacks: MockCallbacks;
 
     beforeEach(() => {
       callbacks = {
@@ -284,7 +284,7 @@ describe('MigrationService', () => {
 
       const service = new MigrationService(config, callbacks);
       // Mock window download trigger
-      const mockTrigger = vi.spyOn(service as any, 'triggerBrowserDownload').mockImplementation(() => {});
+      const mockTrigger = vi.spyOn(withDownload(service), 'triggerBrowserDownload').mockImplementation(() => {});
 
       const result = await service.runPackageDownloadFlow();
 
@@ -314,13 +314,13 @@ describe('MigrationService', () => {
       targetClientSecret: 'tgt-client-secret',
       targetAuthority: 'https://auth-tgt-test.com',
       targetAudience: 'https://api-tgt-test.com',
-      dataTrees: [] as any[],
+      dataTrees: [] as DataTree[],
       database: 'master',
       transferId: 'test-transfer-id-123',
       demoMode: false
     };
 
-    let callbacks: any;
+    let callbacks: MockCallbacks;
 
     beforeEach(() => {
       callbacks = {
@@ -373,7 +373,7 @@ describe('MigrationService live transfer: waits, skipped items, retries and impo
   const ok = (body: unknown) => ({ ok: true, status: 200, json: () => Promise.resolve(body), text: () => Promise.resolve(JSON.stringify(body)) });
   const fail = (status: number, text = 'boom') => ({ ok: false, status, text: () => Promise.resolve(text) });
 
-  type Route = unknown | ((call: number, body: any) => unknown);
+  type Route = unknown | ((call: number, body: Record<string, unknown>) => unknown);
   const happy: Record<string, Route> = {
     initiate: ok({ success: true }),
     status: ok({ State: 'Completed', ChunkSetsMetadata: [{ ChunkSetId: 'set-a', ChunkCount: 1 }] }),
@@ -403,7 +403,7 @@ describe('MigrationService live transfer: waits, skipped items, retries and impo
 
   let config: MigrationConfig;
   let onLog: ReturnType<typeof vi.fn>;
-  let callbacks: { onLog: any; onProgress: any; onStepChange: any };
+  let callbacks: MockCallbacks;
   const logged = (type: string) => onLog.mock.calls.filter(([, t]) => t === type).map(([m]) => m as string);
   const run = () => new MigrationService(config, callbacks).runMigration();
 
@@ -593,7 +593,7 @@ describe('MigrationService live transfer: waits, skipped items, retries and impo
         download: (call: number) => (call === 1 ? fail(502) : { ok: true, status: 200, blob: () => Promise.resolve(new Blob(['zip'])) }),
       });
       const service = new MigrationService(config, callbacks);
-      vi.spyOn(service as any, 'triggerBrowserDownload').mockImplementation(() => {});
+      vi.spyOn(withDownload(service), 'triggerBrowserDownload').mockImplementation(() => {});
 
       expect(await service.runPackageDownloadFlow()).toBe(true);
 
@@ -609,7 +609,7 @@ describe('MigrationService live transfer: waits, skipped items, retries and impo
       expect(await new MigrationService(config, callbacks).runPackageImportFlow(raif())).toBe(true);
 
       expect(count('upload')).toBe(2);
-      const [first, again] = fn.mock.calls.filter(([u]) => u === '/api/migrate/upload').map(([, init]) => init as any);
+      const [first, again] = fn.mock.calls.filter(([u]) => u === '/api/migrate/upload').map(([, init]) => init as { headers: Record<string, string> });
       expect(first.headers['x-chunk-index']).toBe('0');
       expect(again).toEqual(first);
       expect(logged('warning').some(m => m.startsWith('Upload 1 answered HTTP 504'))).toBe(true);

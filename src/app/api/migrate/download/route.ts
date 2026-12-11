@@ -3,6 +3,8 @@ import { NextResponse } from 'next/server';
 import { getOAuthToken } from '@/utils/auth';
 import JSZip from 'jszip';
 
+type PackageTree = { ItemPath: string; ItemId?: string; Scope?: string; MergeStrategy?: string };
+
 async function fetchItemId(host: string, token: string, path: string): Promise<string | null> {
   const graphqlUrl1 = `${host.replace(/\/$/, '')}/sitecore/api/authoring/graphql/v1/`;
   const graphqlUrl2 = `${host.replace(/\/$/, '')}/sitecore/api/authoring/graphql/v1`;
@@ -74,17 +76,18 @@ export async function POST(request: Request) {
 
     // Dynamic Server-Side Token Generation
     let sourceToken = '';
-    try {
-      sourceToken = await getOAuthToken(sourceAuthority, sourceClientId, sourceClientSecret, sourceAudience);
-    } catch (err) {
-      if (!isDemo) {
+    if (!isDemo) {
+      try {
+        sourceToken = await getOAuthToken(sourceAuthority, sourceClientId, sourceClientSecret, sourceAudience);
+      } catch (err) {
         return NextResponse.json({ error: `Authentication failed: ${err instanceof Error ? err.message : String(err)}` }, { status: 401 });
       }
     }
 
     // Resolve Item IDs for package metadata
-    const resolvedDataTrees = await Promise.all((dataTrees || []).map(async (tree: any) => {
-      let itemId = tree.ItemId;
+    const trees: PackageTree[] = dataTrees || [];
+    const resolvedDataTrees = await Promise.all(trees.map(async (tree) => {
+      let itemId: string | null | undefined = tree.ItemId;
       if (!itemId && !isDemo && sourceToken) {
         itemId = await fetchItemId(sourceHost, sourceToken, tree.ItemPath);
       }
@@ -150,7 +153,7 @@ export async function POST(request: Request) {
 
     const zipBuffer = await zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 
-    return new NextResponse(zipBuffer as any, {
+    return new NextResponse(Buffer.from(zipBuffer), {
       headers: {
         'Content-Type': 'application/zip',
         'Content-Disposition': `attachment; filename="contentTransfer-${transferId}.zip"`

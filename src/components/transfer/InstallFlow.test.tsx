@@ -7,6 +7,8 @@ import type { Env } from '@/lib/sdk';
 import { TIMING } from '@/lib/transfer';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
 import { entriesIn, historyReply, historyStore, type HistoryStore } from '@/test/fakeHistory';
+import { isSettings, settingsReply } from '@/test/fakeSettings';
+import { SETTINGS_PATH } from '@/lib/settings';
 
 const DEV: Env = { id: 'dev', name: 'Acme · Development', contextId: 'ctx-dev', tenantName: 'acme-dev' };
 const QA: Env = { id: 'qa', name: 'Acme · QA', contextId: 'ctx-qa', tenantName: 'acme-qa' };
@@ -30,16 +32,24 @@ function handlers(overrides: Record<string, Handler> = {}, history: HistoryStore
   };
 }
 
-function setup({ envs = [DEV, QA, PROD], overrides = {} }: { envs?: Env[]; overrides?: Record<string, Handler> } = {}) {
+/** `settings`: each environment's settings JSON, by context ID, or 'fail' when they can't be read. */
+function setup({ envs = [DEV, QA, PROD], overrides = {}, settings = {} }: { envs?: Env[]; overrides?: Record<string, Handler>; settings?: Record<string, string> } = {}) {
   const history = historyStore('ctx-dev', 'ctx-qa', 'ctx-prod');
-  const { client, calls } = fakeClient(handlers(overrides, history));
+  for (const [ctx, value] of Object.entries(settings)) history[ctx][SETTINGS_PATH] = { id: `${ctx}-settings`, name: 'Settings', value };
+  const base = handlers(overrides, history);
+  const gql = base['xmc.authoring.graphql'];
+  const { client, calls } = fakeClient({
+    ...base,
+    'xmc.authoring.graphql': (p) =>
+      isSettings(p) ? (settings[p.query.sitecoreContextId] === 'fail' ? { status: 500 } : settingsReply(history[p.query.sitecoreContextId])(p)) : gql(p),
+  });
   const onHome = vi.fn();
   const view = render(<InstallFlow client={client} envs={envs} onHome={onHome} />);
   return { client, calls, onHome, history, ...view };
 }
 
 const META = [
-  { ItemPath: '/sitecore/content/A', ItemId: 'id-a', Scope: 'ItemAndDescendants', MergeStrategy: 'OverrideExistingTree' },
+  { ItemPath: '/sitecore/content/A', ItemId: 'id-a', Scope: 'ItemAndDescendants', MergeStrategy: 'OverrideExistingItem' },
   { ItemPath: '/sitecore/media library/B', ItemId: 'id-b', Scope: 'SingleItem', MergeStrategy: 'LatestWin' },
 ];
 
@@ -67,7 +77,8 @@ const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('butto
 const install = () => screen.getByRole('button', { name: 'Install package' });
 const target = (env: Env) => within(screen.getByRole('group', { name: 'Install into' })).getByRole('radio', { name: new RegExp(env.name) });
 const pick = (env: Env) => fireEvent.click(target(env));
-const prodBox = () => screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' });
+const prodBox = () => screen.getByRole('textbox', { name: 'Type Acme Production to confirm' });
+const confirmProd = () => fireEvent.change(prodBox(), { target: { value: PROD.name } });
 const ofKey = (calls: { key: string }[], k: string) => calls.filter((c) => c.key === CT + k) as any[];
 // A promise handler that stays pending until `release()`; `ready()` waits until the engine reached it.
 function hold() {
@@ -130,21 +141,45 @@ describe('InstallFlow', () => {
     expect(onHome).toHaveBeenCalledTimes(2);
   });
 
-  it('a production target needs the checkbox, and changing the target clears it', async () => {
+  it('a production target needs its name typed, and changing the target clears it', async () => {
     setup({ envs: [DEV, PROD] });
     await load();
     pick(DEV);
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
     expect(install()).toBeEnabled();
     pick(PROD);
     expect(screen.getByText('Acme Production looks like a production environment.')).toBeInTheDocument();
     expect(install()).toBeDisabled();
-    fireEvent.click(prodBox());
+    confirmProd();
     expect(install()).toBeEnabled();
     pick(DEV);
     pick(PROD);
-    expect(prodBox()).not.toBeChecked();
+    expect(prodBox()).toHaveValue('');
     expect(install()).toBeDisabled();
+  });
+
+  it("a package row that replaces everything below asks for the target's name", async () => {
+    setup({ envs: [DEV, QA] });
+    const zip = new JSZip().file('package.raif', 'r').file('package-metadata.json', JSON.stringify([{ ...META[0], MergeStrategy: 'OverrideExistingTree' }]));
+    fireEvent.change(screen.getByLabelText('Package file'), { target: { files: [new File([await zip.generateAsync({ type: 'uint8array' })], NAME)] } });
+    await screen.findByText(NAME);
+    pick(QA);
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' })).toBeInTheDocument());
+    expect(install()).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' }), { target: { value: QA.name } });
+    expect(install()).toBeEnabled();
+  });
+
+  it('follows the settings: a blocked target cannot be picked, and one whose settings cannot be read needs its name typed', async () => {
+    setup({ settings: { 'ctx-dev': '{"role":"dev","blockAsTarget":true}', 'ctx-qa': 'fail' } });
+    await waitFor(() => expect(target(DEV)).toBeDisabled());
+    expect(await screen.findByText(/Couldn't read the settings of Acme · QA/)).toBeInTheDocument();
+    await load();
+    pick(QA);
+    expect(screen.getByText("Acme · QA's settings couldn't be read, so it's treated as production.")).toBeInTheDocument();
+    expect(install()).toBeDisabled();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' }), { target: { value: QA.name } });
+    expect(install()).toBeEnabled();
   });
 
   it('installs into the chosen target on master, then shows Package installed', async () => {
@@ -166,7 +201,8 @@ describe('InstallFlow', () => {
     await waitFor(() => expect(heading).toHaveFocus());
     // Every call, and no other environment, went to the chosen target (asking the host who is signed in goes to none).
     expect(calls.length).toBeGreaterThan(0);
-    for (const c of calls.filter((c) => c.key !== 'host.user')) expect(c.params.query.sitecoreContextId).toBe('ctx-qa');
+    // (Each environment's settings are read on arrival: those reads aside.)
+    for (const c of calls.filter((c) => c.key !== 'host.user' && !c.params?.body?.query?.startsWith('query Settings'))) expect(c.params.query.sitecoreContextId).toBe('ctx-qa');
     const saves = ofKey(calls, 'saveChunk');
     expect(saves.map((c) => c.params.query.isMedia)).toEqual([false, true]);
     expect(ofKey(calls, 'consumeFile')[0].params.query).toMatchObject({ databaseName: 'master', sitecoreContextId: 'ctx-qa' });
@@ -334,7 +370,7 @@ describe('InstallFlow', () => {
     setup({ envs: [DEV, PROD] });
     await load();
     pick(PROD);
-    fireEvent.click(prodBox());
+    confirmProd();
     click('Install package');
     await screen.findByText('Package installed');
 
@@ -347,15 +383,15 @@ describe('InstallFlow', () => {
 
     await load();
     pick(PROD);
-    expect(prodBox()).not.toBeChecked();
+    expect(prodBox()).toHaveValue('');
     expect(install()).toBeDisabled();
   });
 
-  it('Try again after a failure keeps the package and target, but asks for the tick again', async () => {
+  it('Try again after a failure keeps the package and target, but asks for the name again', async () => {
     const { calls } = setup({ envs: [DEV, PROD], overrides: { saveChunk: () => ({ status: 500 }) } });
     await load();
     pick(PROD);
-    fireEvent.click(prodBox());
+    confirmProd();
     click('Install package');
     const heading = await screen.findByRole('heading', { level: 1, name: 'Install failed' });
     await waitFor(() => expect(heading).toHaveFocus());
@@ -365,11 +401,11 @@ describe('InstallFlow', () => {
     expect(screen.getByText(NAME)).toBeInTheDocument();
     expect(screen.getByText('/sitecore/content/A')).toBeInTheDocument();
     expect(target(PROD)).toBeChecked();
-    expect(prodBox()).not.toBeChecked();
+    expect(prodBox()).toHaveValue('');
     expect(install()).toBeDisabled();
 
     // The kept package installs again once confirmed.
-    fireEvent.click(prodBox());
+    confirmProd();
     click('Install package');
     await screen.findByRole('heading', { level: 1, name: 'Install failed' });
     expect(ofKey(calls, 'saveChunk')).toHaveLength(2);

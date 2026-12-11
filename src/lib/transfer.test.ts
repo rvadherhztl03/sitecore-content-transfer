@@ -5,6 +5,9 @@ import { readPackage, type PackagePart } from '@/lib/package';
 import {
   IMPORT_STEP,
   IMPORT_STEPS,
+  CHILDREN_PAGE,
+  CHUNK_CACHE,
+  REQUEST_TIMEOUT,
   TIMING,
   TRANSFER_STEPS,
   backgroundNote,
@@ -552,7 +555,7 @@ describe('publish to Experience Edge', () => {
     let polled = 0;
     return (p: any): FakeReply => {
       const q: string = p.body.query;
-      if (q.includes('GetItemChildren')) return { data: { data: { item: { children: { nodes: [{ itemId: 'c1', name: 'C1', path: `${C}/C1`, children: { nodes: [] } }] } } } } };
+      if (q.includes('ChildPaths')) return { data: { data: { item: { children: { nodes: [{ path: `${C}/C1` }], pageInfo: { hasNextPage: false } } } } } };
       if (q.startsWith('mutation')) return { data: { data: { publishItem: { operationId: `op-${++started}` } } } };
       return { data: { data: { publishingStatus: status(polled++) } } };
     };
@@ -864,6 +867,30 @@ describe('several targets', () => {
     expect(r.logs.some(([m]) => /may still finish importing/.test(m))).toBe(false);
   });
 
+  it('reads each chunk from the source once and copies it to every target', async () => {
+    const { client, calls } = fakeClient(happyHandlers());
+    expect(await runTransfer(client, { ...OPTS, targets: [...both(), { env: { id: 'r4', name: 'Prod', contextId: 'ctx-prod' } }] }, recorder().cb)).toBe(true);
+    expect(perChunk(ofKey(calls, 'getChunk'))).toEqual({ 'cs1/0': 1, 'cs1/1': 1 });
+    expect(ctxSeq(calls, 'saveChunk')).toEqual(['ctx-qa', 'ctx-qa', 'ctx-uat', 'ctx-uat', 'ctx-prod', 'ctx-prod']);
+    for (const ctx of ['ctx-uat', 'ctx-prod']) {
+      const got = await Promise.all(ofKey(calls, 'saveChunk').filter((c) => ctxOf(c) === ctx).map(async (c) => [c.params.query.isMedia, await c.params.body.text()]));
+      expect(got.sort()).toEqual([[false, 'c0'], [true, 'c1']]);
+    }
+  });
+
+  it('past the memory ceiling, reads the chunks that did not fit from the source again', async () => {
+    const max = CHUNK_CACHE.maxBytes;
+    CHUNK_CACHE.maxBytes = 2; // each chunk is 2 bytes: only the first one read is kept
+    try {
+      const { client, calls } = fakeClient(happyHandlers());
+      expect(await runTransfer(client, { ...OPTS, targets: both() }, recorder().cb)).toBe(true);
+      expect(ofKey(calls, 'getChunk')).toHaveLength(3);
+      expect(ctxSeq(calls, 'saveChunk')).toHaveLength(4);
+    } finally {
+      CHUNK_CACHE.maxBytes = max;
+    }
+  });
+
   it('warns about the target that was importing when the run fails there', async () => {
     const { client, calls } = fakeClient(happyHandlers({ getBlobState: (p) => ({ data: { status: p.query.sitecoreContextId === 'ctx-uat' ? 'Error' : 'OK' } }) }));
     const r = recorder();
@@ -877,11 +904,16 @@ describe('several targets', () => {
 describe('+ Children', () => {
   const GQL = 'xmc.authoring.graphql';
   const HOME = '/sitecore/content/Acme/Home';
-  const node = (name: string) => ({ itemId: `{${name}}`, name, path: `${HOME}/${name}`, children: { nodes: [] } });
-  // Answers both the children lookup and the item ID lookup.
+  // Answers both the children lookup, a page of `first` after the cursor (the index it starts at), and the item ID lookup.
   const withChildren = (names: string[], overrides: Record<string, Handler> = {}) => ({
     ...happyHandlers(overrides),
-    [GQL]: () => ({ data: { data: { item: { itemId: '{HOME}', children: { nodes: names.map(node) } } } } }),
+    [GQL]: (p: any): FakeReply => {
+      const { first, after } = p.body.variables;
+      const from = after ? Number(after) : 0;
+      const nodes = names.slice(from, from + (first ?? names.length)).map((name) => ({ path: `${HOME}/${name}` }));
+      const pageInfo = { hasNextPage: from + nodes.length < names.length, endCursor: String(from + nodes.length) };
+      return { data: { data: { item: { itemId: '{HOME}', children: { nodes, pageInfo } } } } };
+    },
   });
   const ROW: DataTree = { itemPath: HOME, scope: 'ItemAndChildren', mergeStrategy: 'KeepExistingItem' };
   const single = (itemPath: string): DataTree => ({ itemPath, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' });
@@ -894,7 +926,7 @@ describe('+ Children', () => {
     expect(sent(calls)).toEqual([single(HOME), single(`${HOME}/About`), single(`${HOME}/News`)]);
     const lookup = calls.find((c) => c.key === GQL);
     expect(lookup.params.query.sitecoreContextId).toBe('ctx-dev');
-    expect(lookup.params.body.variables).toEqual({ path: HOME });
+    expect(lookup.params.body.variables).toEqual({ path: HOME, first: CHILDREN_PAGE, after: null });
     expect(r.logs).toContainEqual([`Including 2 children of ${HOME}.`, 'info']);
   });
 
@@ -917,16 +949,31 @@ describe('+ Children', () => {
     expect(sent(calls)).toEqual([TREES[0], single(HOME), single(`${HOME}/About`), own]);
   });
 
-  it('stops before creating the job when the item has 1,000 or more children', async () => {
-    const { client, calls } = fakeClient(withChildren(Array.from({ length: 1000 }, (_, i) => `c${i}`)));
+  it('reads every child a page at a time, however many there are', async () => {
+    const names = Array.from({ length: 2 * CHILDREN_PAGE + 1 }, (_, i) => `c${i}`);
+    const { client, calls } = fakeClient(withChildren(names));
+    const r = recorder();
+    expect(await runTransfer(client, { ...OPTS, dataTrees: [ROW] }, r.cb)).toBe(true);
+    const pages = calls.filter((c) => c.key === GQL && c.params.body.query.includes('ChildPaths')) as any[];
+    expect(pages.map((c) => c.params.body.variables.after)).toEqual([null, String(CHILDREN_PAGE), String(2 * CHILDREN_PAGE)]);
+    expect(sent(calls)).toEqual([single(HOME), ...names.map((n) => single(`${HOME}/${n}`))]);
+    expect(r.logs).toContainEqual([`Including 2,001 children of ${HOME}.`, 'info']);
+  });
+
+  it('refuses an item with more than 10,000 children, suggesting + Everything below', async () => {
+    const names = Array.from({ length: 10 * CHILDREN_PAGE + 1 }, (_, i) => `c${i}`);
+    const { client, calls } = fakeClient(withChildren(names));
     const r = recorder();
     expect(await runTransfer(client, { ...OPTS, dataTrees: [ROW] }, r.cb)).toBe(false);
-    expect(ofKey(calls, 'createContentTransfer')).toHaveLength(0);
-    expect(r.steps).toContainEqual([0, 'fail']);
-    expect(r.logs).toContainEqual([
-      `${HOME} has 1,000 or more children, too many to add one by one. Use + Everything below, or pick the children you need.`,
-      'error',
-    ]);
+    expect(r.logs.flat().join('\n')).toContain(`${HOME} has more than 10,000 children, too many for + Children: pick + Everything below for it instead.`);
+    expect(ofKey(calls, 'createContentTransfer')).toEqual([]);
+  });
+
+  it('stops paging when the cursor does not move on', async () => {
+    const page = { nodes: [{ path: `${HOME}/A` }], pageInfo: { hasNextPage: true, endCursor: 'same' } };
+    const { client, calls } = fakeClient({ ...happyHandlers(), [GQL]: () => ({ data: { data: { item: { itemId: '{HOME}', children: page } } } }) });
+    expect(await runTransfer(client, { ...OPTS, dataTrees: [ROW] }, recorder().cb)).toBe(true);
+    expect(calls.filter((c) => c.key === GQL && c.params.body.query.includes('ChildPaths'))).toHaveLength(2);
   });
 
   it('exports the expanded items, and the package lists the row as chosen', async () => {
@@ -1392,6 +1439,29 @@ describe('brief failures', () => {
     const r = recorder();
     expect(await runTransfer(client, OPTS, r.cb)).toBe(true);
     expect(retries(r.logs)).toEqual([["Dev didn't answer in time. Trying again in 0 s.", 'warning']]);
+  });
+
+  it("tries again on the SDK's TIMEOUT error code, whatever its message", async () => {
+    const timeout = () => {
+      throw Object.assign(new Error('Request for action "host.request" ran out of time'), { code: 'TIMEOUT' });
+    };
+    const { client } = fakeClient(happyHandlers({ saveChunk: failing(1, timeout, () => ({})) }));
+    const r = recorder();
+    expect(await runTransfer(client, OPTS, r.cb)).toBe(true);
+    expect(retries(r.logs)).toEqual([["QA didn't answer in time. Trying again in 0 s.", 'warning']]);
+  });
+
+  it('gives the calls that are safe to repeat their own timeout, and never the others', async () => {
+    const { client, calls } = fakeClient(happyHandlers());
+    expect(await runTransfer(client, OPTS, recorder().cb)).toBe(true);
+    const timeoutOf = (k: string) => [...new Set(ofKey(calls, k).map((c) => c.timeoutMs))];
+    expect(timeoutOf('getChunk')).toEqual([REQUEST_TIMEOUT.chunkMs]);
+    expect(timeoutOf('saveChunk')).toEqual([REQUEST_TIMEOUT.chunkMs]);
+    expect(timeoutOf('getContentTransferStatus')).toEqual([REQUEST_TIMEOUT.statusMs]);
+    expect(timeoutOf('getBlobState')).toEqual([REQUEST_TIMEOUT.statusMs]);
+    for (const k of ['createContentTransfer', 'completeChunkSetTransfer', 'consumeFile', 'deleteContentTransfer']) {
+      expect(timeoutOf(k)).toEqual([undefined]);
+    }
   });
 
   it('waits 2 s, then 5 s, then gives up after the third attempt', async () => {

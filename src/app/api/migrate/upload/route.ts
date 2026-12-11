@@ -21,10 +21,10 @@ export async function POST(request: Request) {
 
     // Dynamic Server-Side Token Generation
     let targetToken = '';
-    try {
-      targetToken = await getOAuthToken(targetAuthority, targetClientId, targetClientSecret, targetAudience);
-    } catch (err) {
-      if (!isDemo) {
+    if (!isDemo) {
+      try {
+        targetToken = await getOAuthToken(targetAuthority, targetClientId, targetClientSecret, targetAudience);
+      } catch (err) {
         return NextResponse.json({ error: `Authentication failed: ${err instanceof Error ? err.message : String(err)}` }, { status: 401 });
       }
     }
