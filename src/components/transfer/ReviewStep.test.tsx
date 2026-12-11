@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { ProdConfirm, PublishChoice, ReviewStep, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
+import { PublishChoice, ReviewStep, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import { languageDiff } from '@/lib/language';
@@ -46,23 +46,6 @@ describe('needsProdConfirm', () => {
   });
 });
 
-describe('ProdConfirm', () => {
-  it('announces the callout and labels the checkbox', () => {
-    const onChange = vi.fn();
-    render(<ProdConfirm target={PROD} checked={false} onChange={onChange} />);
-    expect(screen.getByRole('alert')).toHaveTextContent('Acme · Production looks like a production environment.');
-    const box = screen.getByRole('checkbox', { name: 'I understand this writes to Acme · Production' });
-    expect(box).not.toBeChecked();
-    fireEvent.click(box);
-    expect(onChange).toHaveBeenCalledWith(true);
-  });
-
-  it('shows the checked state', () => {
-    render(<ProdConfirm target={PROD} checked onChange={() => {}} />);
-    expect(screen.getByRole('checkbox')).toBeChecked();
-  });
-});
-
 describe('needsTypedConfirm', () => {
   it('is true for a production target, or any row that replaces everything below', () => {
     expect(needsTypedConfirm(PROD, [HERO])).toBe(true);
@@ -74,6 +57,11 @@ describe('needsTypedConfirm', () => {
   it('follows a configured role over the name', () => {
     expect(needsTypedConfirm({ ...QA, role: 'prod' }, [HERO])).toBe(true);
     expect(needsTypedConfirm({ ...PROD, role: 'test' }, [HERO])).toBe(false);
+  });
+
+  it("is true for a target whose settings couldn't be read, until they are", () => {
+    expect(needsTypedConfirm({ ...QA, settings: 'failed' }, [HERO])).toBe(true);
+    expect(needsTypedConfirm({ ...QA, settings: 'done' }, [HERO])).toBe(false);
   });
 });
 
@@ -93,6 +81,13 @@ describe('TypedConfirm', () => {
     render(<TypedConfirm target={{ ...QA, role: 'prod' }} trees={[HOME]} onChange={vi.fn()} />);
     expect(screen.getByText('Acme · QA is marked as production.')).toBeInTheDocument();
     expect(screen.getByText('"Replace it and everything below" deletes items on Acme · QA that the source doesn\'t have.')).toBeInTheDocument();
+  });
+});
+
+describe('TypedConfirm unread settings', () => {
+  it('says the target is treated as production', () => {
+    render(<TypedConfirm target={{ ...QA, settings: 'failed' }} trees={[HERO]} onChange={vi.fn()} />);
+    expect(screen.getByText("Acme · QA's settings couldn't be read, so it's treated as production.")).toBeInTheDocument();
   });
 });
 

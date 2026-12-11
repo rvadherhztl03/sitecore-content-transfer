@@ -131,12 +131,13 @@ describe('CompareView', () => {
       expect(rows()).toEqual(ALL);
     });
 
-    it('shows only items the source updated since that day, and clearing the date brings the rest back', async () => {
+    it('shows only items the source updated since that day, and every item new on it, and clearing the date brings the rest back', async () => {
       setup({ source: DATED_SOURCE });
       await listed();
-      setSince('2026-10-10');
-      // Launch was updated before, Promo has no __Updated, and Old has no source side.
-      expect(rows()).toEqual([ALL[0], ALL[1], ALL[2]]);
+      setSince('2026-10-16');
+      // Data was updated before, and Old has no source side. The new items show whatever their dates (Launch's is older,
+      // Promo has none): the target doesn't have them.
+      expect(rows()).toEqual([ALL[1], ALL[2], ALL[3], ALL[4]]);
       setSince('');
       expect(rows()).toEqual(ALL);
     });
@@ -145,38 +146,40 @@ describe('CompareView', () => {
       const { onAdd } = setup({ source: DATED_SOURCE });
       await listed();
       expect(chip(/^New on Acme · Dev 3$/)).toBeInTheDocument();
-      setSince('2026-10-10');
-      // News only: Launch was updated before the date and Promo has no __Updated. Only on has no source side.
-      expect(chip(/^New on Acme · Dev 1$/)).toBeInTheDocument();
-      expect(chip(/^Changed 1$/)).toBeInTheDocument();
+      setSince('2026-10-16');
+      // Data was updated before the date. Only on has no source side.
+      expect(chip(/^New on Acme · Dev 3$/)).toBeInTheDocument();
+      expect(chip(/^Changed 0$/)).toBeInTheDocument();
       expect(chip(/^Only on Acme · QA 0$/)).toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: 'Select all new and changed' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Add 2 to the list' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Add 3 to the list' }));
       expect(onAdd).toHaveBeenCalledWith([
-        { itemPath: `${R}/Data`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
-        { itemPath: `${R}/Home/News`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
+        { itemPath: `${R}/Home/News`, scope: 'ItemAndDescendants', mergeStrategy: 'KeepExistingItem' },
+        { itemPath: `${R}/Home/Promo`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
       ]);
     });
 
     it('works with the Show chips', async () => {
       setup({ source: DATED_SOURCE });
       await listed();
-      setSince('2026-10-10');
-      fireEvent.click(chip(/^Changed 1$/));
-      expect(rows()).toEqual([ALL[1], ALL[2]]);
-      fireEvent.click(chip(/^Changed 1$/));
-      expect(rows()).toEqual([ALL[0], ALL[1], ALL[2]]);
+      setSince('2026-10-16');
+      fireEvent.click(chip(/^New on Acme · Dev 3$/));
+      expect(rows()).toEqual([ALL[1]]);
+      fireEvent.click(chip(/^New on Acme · Dev 3$/));
+      expect(rows()).toEqual([ALL[1], ALL[2], ALL[3], ALL[4]]);
     });
 
     it('says when nothing shown was updated since that day', async () => {
       setup({ source: DATED_SOURCE });
       await listed();
+      // The new items would show whatever the date.
+      fireEvent.click(chip(/^New on Acme · Dev 3$/));
       setSince('2027-01-01');
       expect(screen.queryByRole('listitem')).not.toBeInTheDocument();
       expect(screen.getByText('No shown items were updated on Acme · Dev since 2027-01-01.')).toBeInTheDocument();
       setSince('');
       expect(screen.queryByText(/No shown items/)).not.toBeInTheDocument();
-      expect(rows()).toEqual(ALL);
+      expect(rows()).toEqual([ALL[0], ALL[1], ALL[5]]);
     });
 
     it('still says when the comparison stopped at the limit', async () => {
@@ -189,15 +192,15 @@ describe('CompareView', () => {
     it('Pick all shown picks only the new and changed items on show, and adds to what is picked', async () => {
       const { onAdd } = setup({ source: DATED_SOURCE });
       await listed();
-      setSince('2026-10-10');
+      setSince('2026-10-16');
       fireEvent.click(screen.getByRole('button', { name: 'Pick all shown' }));
-      // Data and News; Launch and Promo are out of view, and Footer is a different item.
-      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).toBeChecked();
+      // The new items; Data is out of view, and Footer is a different item.
       expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News` })).toBeChecked();
-      expect(screen.getByRole('button', { name: 'Add 2 to the list' })).toBeEnabled();
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` })).toBeChecked();
+      expect(screen.getByRole('button', { name: 'Add 3 to the list' })).toBeEnabled();
 
       setSince('');
-      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` })).not.toBeChecked();
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeChecked();
       fireEvent.click(screen.getByRole('button', { name: 'Pick all shown' }));
       expect(screen.getByRole('button', { name: 'Add 4 to the list' })).toBeEnabled();
       fireEvent.click(screen.getByRole('button', { name: 'Add 4 to the list' }));
@@ -205,18 +208,6 @@ describe('CompareView', () => {
         { itemPath: `${R}/Data`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
         { itemPath: `${R}/Home/News`, scope: 'ItemAndDescendants', mergeStrategy: 'KeepExistingItem' },
         { itemPath: `${R}/Home/Promo`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
-      ]);
-    });
-
-    it('a new item picked without the items under it that are out of view goes in alone', async () => {
-      const { onAdd } = setup({ source: DATED_SOURCE });
-      await listed();
-      setSince('2026-10-10');
-      fireEvent.click(screen.getByRole('button', { name: 'Pick all shown' }));
-      fireEvent.click(screen.getByRole('button', { name: 'Add 2 to the list' }));
-      expect(onAdd).toHaveBeenCalledWith([
-        { itemPath: `${R}/Data`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
-        { itemPath: `${R}/Home/News`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
       ]);
     });
 
@@ -299,7 +290,8 @@ describe('CompareView', () => {
       source: DEV.name,
       sourceId: DEV.id,
       target: QA.name,
-      items: [],
+      // It sent where the comparison starts.
+      items: [{ itemPath: R, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' }],
       result: 'success',
       ...over,
     });
@@ -330,8 +322,8 @@ describe('CompareView', () => {
       compare();
       await screen.findByRole('list', { name: 'Differences' });
       expect(screen.getByLabelText('Changed since')).toHaveValue(day('2026-10-10T12:00:00.000Z'));
-      // Only Data was updated on the source since then.
-      expect(rows()).toEqual([`Data${R}/DataShow changesChanged · newer on Acme · Dev`]);
+      // Only Data was updated on the source since then, and News and Launch are new on it.
+      expect(rows()).toEqual([`Data${R}/DataShow changesChanged · newer on Acme · Dev`, `News${R}/Home/NewsNew on Acme · Dev`, `Launch${R}/Home/News/LaunchNew on Acme · Dev`]);
       fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
       expect(screen.getByLabelText('Changed since')).toHaveValue('');
       expect(screen.queryByText(/Since your last transfer/)).not.toBeInTheDocument();
@@ -341,6 +333,19 @@ describe('CompareView', () => {
     it('matches entries recorded before the source id by the source name', async () => {
       await withHistory(run({ sourceId: undefined }));
       expect(await screen.findByText(/Since your last transfer to Acme · QA/)).toBeInTheDocument();
+    });
+
+    it('counts a run that sent an item above where the comparison starts, ignoring case', async () => {
+      await withHistory(run({ items: [{ itemPath: '/sitecore/CONTENT/', scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' }] }));
+      expect(await screen.findByText(/Since your last transfer to Acme · QA/)).toBeInTheDocument();
+    });
+
+    it("leaves the date empty when the last run didn't send where the comparison starts", async () => {
+      await withHistory(run({ items: [{ itemPath: `${R}/Footer`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }] }));
+      compare();
+      await screen.findByRole('list', { name: 'Differences' });
+      expect(screen.getByLabelText('Changed since')).toHaveValue('');
+      expect(screen.queryByText(/Since your last transfer/)).not.toBeInTheDocument();
     });
 
     it('leaves the date empty without a matching run', async () => {

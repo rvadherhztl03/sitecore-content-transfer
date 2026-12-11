@@ -353,6 +353,40 @@ describe('PanelFlow', () => {
       expect(await screen.findByText('Acme · QA is marked as production.')).toBeInTheDocument();
     });
 
+    it("reads the target's settings again at Start, and stops when it has just been blocked", async () => {
+      const base = handlers([DEV, QA, PROD], {})['xmc.authoring.graphql'];
+      const own: Record<string, string> = {};
+      const { calls } = await toReview(DEV, QA, {
+        sdk: {
+          'xmc.authoring.graphql': (p) =>
+            isSettings(p) ? settingsReply(own[p.query.sitecoreContextId] ? { [SETTINGS_PATH]: { id: 's', value: own[p.query.sitecoreContextId] } } : {})(p) : base(p),
+        },
+      });
+      own[`ctx-${QA}`] = '{"role":"test","blockAsTarget":true}';
+      click('Start');
+      expect(await screen.findByText('Acme · QA has just been blocked as a target in its settings, so nothing was sent. Pick another target.')).toBeInTheDocument();
+      expect(calls.filter((c) => c.key.startsWith(CT))).toEqual([]);
+      // Back on the form, where it can't be picked.
+      expect(await screen.findByText("Blocked as a target in this environment's settings.")).toBeInTheDocument();
+    });
+
+    it("keeps Start off while the target's settings are being read, and asks for its name when they can't be", async () => {
+      const base = handlers([DEV, QA, PROD], {})['xmc.authoring.graphql'];
+      let answer!: (r: FakeReply) => void;
+      await toReview(DEV, QA, {
+        names: [DEV, QA],
+        find: (ctx, path) => ({ id: path }),
+        sdk: {
+          'xmc.authoring.graphql': (p) =>
+            isSettings(p) && p.query.sitecoreContextId === `ctx-${QA}` ? new Promise<FakeReply>((r) => (answer = r)) : base(p),
+        },
+      });
+      expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+      answer({ status: 500 });
+      expect(await screen.findByText(/Couldn't read the settings of Acme · QA/)).toBeInTheDocument();
+      expect(screen.getByText("Acme · QA's settings couldn't be read, so it's treated as production.")).toBeInTheDocument();
+    });
+
     it('blocks Start when the page changed on the target since the review, until the checks run again', async () => {
       let rev = 'r1';
       const { calls } = await toReview(DEV, QA, { find: (ctx, path) => ({ id: path, rev: ctx === `ctx-${QA}` ? rev : undefined }) });

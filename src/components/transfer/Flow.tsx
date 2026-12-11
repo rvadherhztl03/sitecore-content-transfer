@@ -2,7 +2,7 @@ import { CompareView } from '@/components/transfer/CompareView';
 import { ContentTree } from '@/components/transfer/ContentTree';
 import { listOf } from '@/components/transfer/copy';
 import { backupName, download, localDate } from '@/components/transfer/download';
-import { EnvironmentCards } from '@/components/transfer/EnvironmentCards';
+import { EnvironmentCards, SettingsAlert } from '@/components/transfer/EnvironmentCards';
 import type { CopyLanguage } from '@/components/transfer/LanguagePlan';
 import { ActionBar, AppHeader, BTN, MAIN, PageHeading } from '@/components/transfer/Layout';
 import { ReviewStep, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
@@ -11,7 +11,7 @@ import { Segmented } from '@/components/transfer/Segmented';
 import { SelectionQueue } from '@/components/transfer/SelectionQueue';
 import { Stepper } from '@/components/transfer/Stepper';
 import { canCopy, languageBackup, useLanguagePlan, useLanguages, type TargetPlan } from '@/components/transfer/useLanguagePlan';
-import { useEnvSettings } from '@/components/transfer/useEnvSettings';
+import { settingsStop, useEnvSettings } from '@/components/transfer/useEnvSettings';
 import { useDrift, usePreflights, type Preflight } from '@/components/transfer/usePreflight';
 import { useRun } from '@/components/transfer/useRun';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -43,8 +43,11 @@ import { mdiArrowRight, mdiSwapHorizontal } from '@mdi/js';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 type Mode = 'transfer' | 'export';
-/** Where a flow opens, from a saved transfer, a history entry or the URL state. Unknown environment ids count as unpicked. */
-export type FlowStart = { step?: number; sourceId?: string; targetIds?: string[]; trees?: DataTree[]; language?: string; backup?: boolean; publish?: boolean };
+/**
+ * Where a flow opens, from a saved transfer, a history entry or the URL state. Unknown environment ids count as unpicked,
+ * and so does a target blocked in its settings. Back up and publish always start as on a new transfer.
+ */
+export type FlowStart = { step?: number; sourceId?: string; targetIds?: string[]; trees?: DataTree[]; language?: string };
 /** The step and route, as the user moves; null once a run has ended. */
 export type FlowState = { step: number; sourceId?: string; targetIds: string[] };
 type Props = { client: SdkClient; mode: Mode; envs: Env[]; onHome(): void; initial?: FlowStart; onState?(state: FlowState | null): void };
@@ -78,7 +81,9 @@ const mergeResults = (before: LanguageResult[], retry: LanguageResult[]): Langua
 export function Flow({ client, mode, envs: granted, onHome, initial, onState }: Props) {
   const transfer = mode === 'transfer';
   // Each environment with its own settings (role, blocked as a target), read when the flow starts.
-  const { envs, save: saveSettings } = useEnvSettings(client, granted);
+  const { envs, save: saveSettings, failed, retry, reload } = useEnvSettings(client, granted);
+  // Why the last Start stopped short after reading the targets' settings again.
+  const [startError, setStartError] = useState<string>();
   const drift = useDrift(client);
   const [step, setStep] = useState(initial?.step ?? 0);
   const [sourceId, setSourceId] = useState<string | undefined>(initial?.sourceId ?? envs[0]?.id);
@@ -101,7 +106,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   const [zip, setZip] = useState<{ blob: Blob; name: string }>();
   // "Back up <targets> first" (on by default), the backups the current transfer made (in target order) and where its
   // steps sit (see transferSteps).
-  const [backupOn, setBackupOn] = useState(initial?.backup ?? true);
+  const [backupOn, setBackupOn] = useState(true);
   const [backupZips, setBackupZips] = useState<{ target: Env; blob: Blob; name: string }[]>([]);
   // Per target of the run: the step that starts writing to it (its import, or a language copy's write) and the step
   // whose finishing means it got everything (Verify, or the write).
@@ -112,7 +117,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   const [restorable, setRestorable] = useState<string[]>([]);
   // "Publish to Experience Edge when done" (off by default), and whether the current transfer publishes: a restore then
   // publishes too, so the live site goes back as well.
-  const [publishOn, setPublishOn] = useState(initial?.publish ?? false);
+  const [publishOn, setPublishOn] = useState(false);
   const [withPublish, setWithPublish] = useState(false);
   // The pre-flight results the current run started with, for its report: the check only runs on Review.
   const [ranChecks, setRanChecks] = useState<Record<string, Preflight>>();
@@ -178,8 +183,11 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     if (!run) page.current?.querySelector<HTMLElement>('main h1')?.focus();
   }, [current, run]);
 
-  // The list is kept as the source's draft until it's sent.
-  useEffect(() => saveDraft(sourceId, trees), [sourceId, trees]);
+  // The list is kept as the source's draft until it's sent. An opened list (a saved transfer, Run again) only once it's
+  // edited, so it doesn't replace the draft the source already had.
+  useEffect(() => {
+    if (trees !== initial?.trees) saveDraft(sourceId, trees);
+  }, [sourceId, trees, initial?.trees]);
   // The route and step go to the URL state; a run that ended clears it, and a successful one its draft too.
   const ended = run?.result;
   const ranFrom = run?.source?.id;
@@ -194,6 +202,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     runner.reset();
     setRestoringId(undefined);
     setProdFor([]);
+    setStartError(undefined);
     setStep(i);
   };
   const changeSource = (id?: string) => {
@@ -214,7 +223,20 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     setTrees((t) => (checked ? mergeTrees(t, [newTree(path)]) : t.filter((x) => x.itemPath !== path)));
 
   // A language copy also waits for its plan, and stays off while an environment can't do it or a target lacks the language.
-  const canStart = routeOk && copyOk && trees.length > 0 && prodOk && (!copyLang || canCopy(languagePlan, preflights, targets, copyLang.code));
+  // A target whose settings are still being read may turn out to be blocked or production: Start waits for them.
+  const canStart =
+    routeOk &&
+    copyOk &&
+    trees.length > 0 &&
+    prodOk &&
+    !targets.some((t) => t.settings === 'loading') &&
+    (!copyLang || canCopy(languagePlan, preflights, targets, copyLang.code));
+  // What Start is checked against once its reads are back: anything changed on Review meanwhile needs Start again.
+  const route = targets.map((t) => t.id).join('|');
+  const latest = useRef({ canStart, trees, route });
+  useEffect(() => {
+    latest.current = { canStart, trees, route };
+  });
 
   const onBackup = (blob: Blob, env: Env) => {
     const pkg = { target: env, blob, name: backupName(env.name) };
@@ -250,8 +272,17 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
 
   const start = async () => {
     if (!canStart) return;
-    // Blocks when a picked item changed on a target since its pre-flight check read it.
-    if (transfer && !(await drift.pass(preflights, targets))) return;
+    setStartError(undefined);
+    if (transfer) {
+      // Blocks when a picked item changed on a target since its pre-flight check read it, or a target's settings now
+      // block it or ask for its name.
+      const [same, fresh] = await Promise.all([drift.pass(preflights, targets), reload!(targets)]);
+      const stop = settingsStop(fresh, prodFor, copy.kind === 'language' ? [] : trees);
+      if (stop) return setStartError(stop);
+      if (!same) return;
+      const now = latest.current;
+      if (!now.canStart || now.trees !== trees || now.route !== route) return;
+    }
     const src = source!;
     setZip(undefined);
     setBackupZips([]);
@@ -625,8 +656,6 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
                           targetNames: targets.map((t) => t.name),
                           trees,
                           language: copyLang?.code,
-                          backup: backupOn,
-                          publish: publishOn,
                         })
                     : undefined
                 }
@@ -692,6 +721,16 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
           once a run exists: RunView's own buttons lead on. */}
       <AppHeader crumb={transfer ? 'New transfer' : 'New export'} onHome={running ? undefined : onHome} onCancel={run ? undefined : onHome} />
       <Stepper steps={steps} current={current} locked={!!run} onGo={go} />
+      {!run && (failed.length > 0 || startError) && (
+        <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-3 px-4 pt-5 sm:px-8">
+          <SettingsAlert failed={failed} onRetry={retry} />
+          {startError && (
+            <Alert variant="danger">
+              <AlertDescription className="break-words">{startError}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+      )}
       {body}
       {footer}
     </div>

@@ -179,7 +179,8 @@ describe('EnvironmentCards', () => {
     expect(ask).toHaveTextContent('This writes to Acme · Development: the setting is saved as an item at /sitecore/system/Modules/Content Transfer/Settings in its master database.');
     expect(onSave).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Save to Acme · Development' }));
-    expect(onSave).toHaveBeenCalledWith(DEV, { role: 'prod', blockAsTarget: undefined });
+    // Only the role: anything else stored there stays as it is.
+    expect(onSave.mock.calls[0]).toEqual([DEV, { role: 'prod' }]);
     await waitFor(() => expect(screen.queryByRole('group', { name: /^Mark/ })).not.toBeInTheDocument());
   });
 
@@ -195,6 +196,21 @@ describe('EnvironmentCards', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't save: HTTP 500");
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('only blocks an environment that has a role already, leaving its role alone', () => {
+    const onSave = vi.fn(async () => {});
+    render(<EnvironmentCards legend="To" name="to" envs={[{ ...PLAIN, role: 'test' }]} onChange={vi.fn()} onSaveSettings={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: `Settings for ${PLAIN.name}` }));
+    fireEvent.click(screen.getByRole('button', { name: 'Block as a target' }));
+    fireEvent.click(screen.getByRole('button', { name: `Save to ${PLAIN.name}` }));
+    expect(onSave.mock.calls[0]).toEqual([{ ...PLAIN, role: 'test' }, { blockAsTarget: true }]);
+  });
+
+  it("keeps the settings menu off until the environment's settings have been read", () => {
+    render(<EnvironmentCards legend="To" name="to" envs={[{ ...DEV, settings: 'loading' }, { ...PROD, settings: 'failed' }]} onChange={vi.fn()} onSaveSettings={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Settings for Acme · Development' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Settings for Acme · Production' })).toBeDisabled();
   });
 
   it('has no settings menu without a way to save', () => {

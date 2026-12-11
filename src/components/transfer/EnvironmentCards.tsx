@@ -1,3 +1,4 @@
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Icon } from '@/lib/icon';
 import type { Env, EnvKind } from '@/lib/sdk';
@@ -21,29 +22,29 @@ export const BLOCKED_REASON = "Blocked as a target in this environment's setting
 const ROLE_NAMES: Record<EnvKind, string> = { prod: 'production', test: 'test', dev: 'dev' };
 
 /** What a settings change says, in the menu and in its confirmation. */
-const changeText = (env: Env, next: EnvSettings) =>
-  !!next.blockAsTarget !== !!env.blockAsTarget
-    ? next.blockAsTarget
+const changeText = (env: Env, change: Partial<EnvSettings>) =>
+  change.blockAsTarget !== undefined
+    ? change.blockAsTarget
       ? `Block ${env.name} as a target`
       : `Allow ${env.name} as a target`
-    : `Mark ${env.name} as ${ROLE_NAMES[next.role]}`;
+    : `Mark ${env.name} as ${ROLE_NAMES[change.role!]}`;
 
-type SettingsProps = { env: Env; onSave(env: Env, settings: EnvSettings): Promise<void> };
+type SettingsProps = { env: Env; onSave(env: Env, change: Partial<EnvSettings>): Promise<void> };
 
 /**
  * The card's settings menu: mark the environment as production, test or dev, or block it as a target. Saving writes to
- * that environment, so it asks first.
+ * that environment, so it asks first, and changes only that one setting there. Off until its settings have been read.
  */
 function SettingsMenu({ env, onSave }: SettingsProps) {
   const [open, setOpen] = useState(false);
-  const [pending, setPending] = useState<EnvSettings>();
+  const [pending, setPending] = useState<Partial<EnvSettings>>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
-  // ponytail: an environment with no role yet keeps its guess (or dev) when only blocking it.
-  const role = envKind(env) ?? 'dev';
-  const choices: EnvSettings[] = [
-    ...(['prod', 'test', 'dev'] as const).filter((r) => r !== env.role).map((r) => ({ role: r, blockAsTarget: env.blockAsTarget })),
-    { role, blockAsTarget: !env.blockAsTarget },
+  // ponytail: an environment with no role yet keeps its guess (or dev) when only blocking it: settings need a role.
+  const block = { blockAsTarget: !env.blockAsTarget };
+  const choices: Partial<EnvSettings>[] = [
+    ...(['prod', 'test', 'dev'] as const).filter((r) => r !== env.role).map((r) => ({ role: r })),
+    env.role ? block : { role: envKind(env) ?? 'dev', ...block },
   ];
   const save = async () => {
     setSaving(true);
@@ -65,6 +66,7 @@ function SettingsMenu({ env, onSave }: SettingsProps) {
         size="icon-sm"
         aria-label={`Settings for ${env.name}`}
         aria-expanded={open || !!pending}
+        disabled={!!env.settings && env.settings !== 'done'}
         className="shrink-0 pointer-coarse:size-11"
         onClick={() => {
           setOpen(!open && !pending);
@@ -127,12 +129,33 @@ type Props = {
   /** These cards pick where to write: an environment configured `blockAsTarget` isn't pickable. */
   targets?: boolean;
   /** Adds a settings menu to each card (mark as production, test or dev; block as a target), saving to that environment. */
-  onSaveSettings?(env: Env, settings: EnvSettings): Promise<void>;
+  onSaveSettings?(env: Env, change: Partial<EnvSettings>): Promise<void>;
 } & (
   | { multiple?: false; value?: string; onChange(id: string): void }
   /** Checkboxes: any number, kept in the order they were picked. */
   | { multiple: true; value: string[]; onChange(ids: string[]): void }
 );
+
+/**
+ * Says which environments' settings couldn't be read, with Retry. Until they are, writing to one needs its name typed.
+ * `failed`: as useEnvSettings gives it.
+ */
+export function SettingsAlert({ failed, onRetry }: { failed: { env: Env; error: string }[]; onRetry(): void }) {
+  if (!failed.length) return null;
+  return (
+    <Alert variant="danger">
+      <AlertDescription className="flex flex-wrap items-center gap-x-2 break-words">
+        {failed.map(({ env, error }) => (
+          <span key={env.id} className="basis-full">{`Couldn't read the settings of ${env.name}: ${error}`}</span>
+        ))}
+        <span>Until they&apos;re read, writing to one needs its name typed.</span>
+        <Button type="button" variant="link" size="xs" className="pointer-coarse:h-11" onClick={onRetry}>
+          Retry
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
 
 /** A card of radio options (or checkboxes, with `multiple`), one per environment. Place it in a `flex flex-wrap` row: it grows from a 340px basis. */
 export function EnvironmentCards(props: Props) {

@@ -167,6 +167,17 @@ describe('usePreflights recheck', () => {
     });
     expect(done(result.current![QA.id])?.unapproved).toEqual([{ itemPath: NEWS, state: 'Draft' }]);
   });
+
+  it('checks afresh when the same list comes back after a pause (Try again), never showing the old result', async () => {
+    const { client, state } = world();
+    const { result, rerender } = hook(client, [QA], [row(HOME)]);
+    await settled(result, QA);
+    rerender({ trees: [] });
+    expect(result.current).toBeUndefined();
+    state.gates[HOME] = new Promise<void>(() => {});
+    rerender({ trees: [row(HOME)] });
+    expect(result.current).toEqual({ [QA.id]: { status: 'checking' } });
+  });
 });
 
 describe('useDrift', () => {

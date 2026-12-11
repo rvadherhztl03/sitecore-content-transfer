@@ -221,7 +221,8 @@ describe('App', () => {
       click('Save');
       expect(await screen.findByText(/Saved “Home only”/)).toBeInTheDocument();
       const [item] = Object.entries(store['ctx-dev']).filter(([p]) => p.includes('/Content Transfer/Saved/'));
-      expect(JSON.parse(item[1].value!)).toMatchObject({ name: 'Home only', sourceId: 'dev', targetIds: ['qa'], trees: [{ itemPath: HOME.itemPath }], backup: true, publish: false });
+      expect(JSON.parse(item[1].value!)).toMatchObject({ name: 'Home only', sourceId: 'dev', targetIds: ['qa'], trees: [{ itemPath: HOME.itemPath }] });
+      expect(JSON.parse(item[1].value!)).not.toHaveProperty('backup');
     });
 
     it('Run again on a history entry opens the transfer on Content with its list', async () => {

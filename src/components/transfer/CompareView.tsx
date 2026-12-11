@@ -37,6 +37,11 @@ const TONE: Record<CompareStatus, string> = {
   onlyTarget: 'bg-neutral-bg text-neutral-fg',
   same: 'bg-neutral-bg text-muted-foreground',
 };
+// Whether `items` (a run's rows) cover `path`: one of them is that item or above it. Sitecore paths ignore case.
+const pathKey = (p: string) => p.replace(/\/+$/, '').toLowerCase();
+const covers = (items: DataTree[], path: string) =>
+  items.some((t) => pathKey(path) === pathKey(t.itemPath) || pathKey(path).startsWith(`${pathKey(t.itemPath)}/`));
+
 const PICKABLE = (s: CompareStatus) => s === 'new' || s === 'changed';
 const BTN = 'h-9 rounded-lg px-3 pointer-coarse:h-11';
 
@@ -45,12 +50,13 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
   const [root, setRoot] = useState(initialPath ?? '/sitecore/content');
   const [state, setState] = useState<State>({ status: 'idle' });
   const [shown, setShown] = useState<Set<CompareStatus>>(new Set(['new', 'changed', 'other', 'onlyTarget']));
-  // The "Changed since" date (YYYY-MM-DD); empty shows every item.
-  const [since, setSince] = useState('');
+  // The "Changed since" date (YYYY-MM-DD) picked; empty shows every item, and none picked yet starts on the last
+  // transfer's day (see below).
+  const [chosenSince, setSince] = useState<string | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [added, setAdded] = useState<number | null>(null);
-  // The last successful transfer from this source into the target, from the target's history: Changed since starts
-  // on its day. History that can't be read leaves the date empty.
+  // The last successful transfer from this source into the target, from the target's history. History that can't be
+  // read leaves the date empty.
   const [last, setLast] = useState<HistoryEntry>();
   useEffect(() => {
     let alive = true;
@@ -59,7 +65,6 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
         const e = lastTransferFrom(entries, source);
         if (!alive || !e) return;
         setLast(e);
-        setSince((s) => s || localDate(new Date(e.at)));
       },
       () => {},
     );
@@ -113,9 +118,14 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
   };
 
   const done = state.status === 'done' ? state : null;
+  // Changed since starts on the last transfer's day, but only when that transfer covered where the comparison starts
+  // (it sent that item or one above it): otherwise its day says nothing about these items.
+  const lastDay = last && covers(last.items, done?.root ?? root.trim()) ? localDate(new Date(last.at)) : '';
+  const since = chosenSince ?? lastDay;
   const stamp = startOfDay(since);
-  // The items the date lets through (all of them without one): the chip counts and Select all go by it too.
-  const dated = (stamp ? done?.items.filter((i) => changedSince(i, stamp)) : done?.items) ?? [];
+  // The items the date lets through (all of them without one): the chip counts and Select all go by it too. An item
+  // new on the source always shows: whenever it was last edited, the target doesn't have it.
+  const dated = (stamp ? done?.items.filter((i) => i.status === 'new' || changedSince(i, stamp)) : done?.items) ?? [];
   const count = (s: CompareStatus) => dated.filter((i) => i.status === s).length;
   // Then the statuses that are on. ponytail: the list stays flat, so a shown child keeps its indent when its parent is hidden.
   const visible = dated.filter((i) => shown.has(i.status));
@@ -154,7 +164,7 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
       </div>
 
       <div className="flex flex-col gap-3 p-3">
-        {last && since === localDate(new Date(last.at)) && (
+        {last && lastDay && since === lastDay && (
           <p role="status" className="text-muted-foreground flex flex-wrap items-center gap-x-1 px-1 text-sm">
             {`Since your last transfer to ${target.name} on ${new Date(last.at).toLocaleDateString()} ·`}
             <Button type="button" variant="link" size="xs" className="pointer-coarse:h-11" onClick={() => setSince('')}>

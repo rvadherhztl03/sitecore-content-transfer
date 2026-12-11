@@ -1,12 +1,12 @@
 import { ONE_ENV, cancelNote, treeWarning } from '@/components/transfer/copy';
-import { BLOCKED_REASON, EnvBadge } from '@/components/transfer/EnvironmentCards';
+import { BLOCKED_REASON, EnvBadge, SettingsAlert } from '@/components/transfer/EnvironmentCards';
 import { ChangesToggle, FieldDiff } from '@/components/transfer/FieldDiff';
 import { Logo } from '@/components/transfer/Logo';
 import { DriftNote, PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
 import { backupName, download } from '@/components/transfer/download';
 import { BackupChoice, PublishChoice, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { RunView } from '@/components/transfer/RunView';
-import { useEnvSettings } from '@/components/transfer/useEnvSettings';
+import { settingsStop, useEnvSettings } from '@/components/transfer/useEnvSettings';
 import { useDrift, usePreflight } from '@/components/transfer/usePreflight';
 import { useRun } from '@/components/transfer/useRun';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
@@ -26,7 +26,7 @@ import { DATABASE, IMPORT_STEP, IMPORT_STEPS, TRANSFER_STEPS, backupTreesFor, ru
 import { cn } from '@/lib/utils';
 import { useEnvironments } from '@/utils/hooks/useEnvironments';
 import { mdiArrowRight } from '@mdi/js';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 const NO_PAGE = 'Open a page in the Pages editor to send it.';
 // The Pages panel is about one page, so "item" becomes "page" here.
@@ -134,7 +134,9 @@ type Props = { client: SdkClient | null; pageName?: string; pagePath?: string };
 export function PanelFlow({ client, pageName, pagePath }: Props) {
   const { envs: granted, loading, error, retry } = useEnvironments(client);
   // Each environment with its own settings (role, blocked as a target).
-  const { envs } = useEnvSettings(client, granted);
+  const { envs, failed, retry: retrySettings, reload } = useEnvSettings(client, granted);
+  // Why the last Start stopped short after reading the target's settings again.
+  const [startError, setStartError] = useState<string>();
   const drift = useDrift(client);
   const [sourceId, setSourceId] = useState<string>();
   const [targetId, setTargetId] = useState<string>();
@@ -171,7 +173,15 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const prodChecked = !!target && prodFor === target.id;
   const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages');
   const dataTrees: DataTree[] = held ? [...extra, { itemPath: held.path, scope, mergeStrategy: merge }] : [];
-  const canStart = !!held && routeOk && !(needsTypedConfirm(target, dataTrees) && !prodChecked) && !drift.checking;
+  // A target whose settings are still being read may turn out to be blocked or production: Start waits for them.
+  const confirmed = !!held && routeOk && target.settings !== 'loading' && !(needsTypedConfirm(target, dataTrees) && !prodChecked);
+  const canStart = confirmed && !drift.checking;
+  // What Start is checked against once its reads are back: anything changed on the review meanwhile needs Start again.
+  const sent = JSON.stringify([target?.id, dataTrees]);
+  const latest = useRef({ confirmed, sent });
+  useEffect(() => {
+    latest.current = { confirmed, sent };
+  });
   const preflight = usePreflight(client, held && !run ? source : undefined, target, dataTrees);
   // Without a finished check (still checking, or it failed), the page is backed up whenever it can be overwritten.
   const backupTrees = backupTreesFor(dataTrees, preflight?.status === 'done' ? preflight.checks : undefined);
@@ -181,6 +191,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const review = () => {
     if (!routeOk || !pagePath) return;
     setProdFor(null);
+    setStartError(undefined);
     setExtra([]);
     setDiffOpen(false);
     setHeld({ name: pageName, path: pagePath });
@@ -197,8 +208,13 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   };
   const start = async () => {
     if (!client || !source || !target || !held || !canStart) return;
-    // Blocks when the page changed on the target since its pre-flight check read it.
-    if (!(await drift.pass({ [target.id]: preflight! }, [target]))) return;
+    setStartError(undefined);
+    // Blocks when the page changed on the target since its pre-flight check read it, or the target's settings now block
+    // it or ask for its name.
+    const [same, fresh] = await Promise.all([drift.pass({ [target.id]: preflight! }, [target]), reload!([target])]);
+    const stop = settingsStop(fresh, prodFor ? [prodFor] : [], dataTrees);
+    if (stop) return setStartError(stop);
+    if (!same || !latest.current.confirmed || latest.current.sent !== sent) return;
     const backup = backupOn ? backupTrees : [];
     setBackupZip(undefined);
     setWithBackup(backup.length > 0);
@@ -431,7 +447,15 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
         <Logo className="size-[30px] shrink-0" />
         <h1 className="text-[15px] font-semibold">Send this page</h1>
       </header>
-      <main className="flex flex-1 flex-col gap-[18px] p-[18px]">{body}</main>
+      <main className="flex flex-1 flex-col gap-[18px] p-[18px]">
+        {!run && <SettingsAlert failed={failed} onRetry={retrySettings} />}
+        {!run && startError && (
+          <Alert variant="danger">
+            <AlertDescription className="break-words">{startError}</AlertDescription>
+          </Alert>
+        )}
+        {body}
+      </main>
       {footer}
     </div>
   );

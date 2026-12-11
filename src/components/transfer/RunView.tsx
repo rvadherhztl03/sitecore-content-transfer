@@ -1,6 +1,6 @@
 import { copyCounts, listOf } from '@/components/transfer/copy';
 import { ActionBar } from '@/components/transfer/Layout';
-import { ProdConfirm, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import { TypedConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Spinner } from '@/components/ui/spinner';
@@ -311,12 +311,12 @@ export function RunView({
     </div>
   );
 
-  // Restore writes to a target again, so it asks first, with the production box for a production target.
+  // Restore writes to a target again, so it asks first, and a production target's name has to be typed.
   const [askingId, setAskingId] = useState<string>();
   const asking = backups.find((b) => b.onRestore && b.target.id === askingId);
   const [prodOk, setProdOk] = useState(false);
   const questionId = useId();
-  const prod = needsProdConfirm(asking?.target);
+  const prod = needsTypedConfirm(asking?.target, []);
   // With several backups each button names its target.
   const many = backups.length > 1;
   const backupButtons = backups.flatMap((b) => [
@@ -362,7 +362,7 @@ export function RunView({
           This puts back every language of these items as it was before the copy, so any later edits to them, in any language, are lost.
         </p>
       )}
-      {prod && <ProdConfirm target={asking.target} checked={prodOk} onChange={setProdOk} />}
+      {prod && <TypedConfirm target={asking.target} trees={[]} onChange={setProdOk} />}
       <div className="flex flex-wrap gap-2.5">
         <Button
           type="button"

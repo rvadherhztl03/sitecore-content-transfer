@@ -25,35 +25,13 @@ import { Fragment, useId, useState } from 'react';
 
 export const needsProdConfirm = (target?: Env): boolean => !!target && envKind(target) === 'prod';
 
-type ProdConfirmProps = { target: Env; checked: boolean; onChange(v: boolean): void };
-
-export function ProdConfirm({ target, checked, onChange }: ProdConfirmProps) {
-  const id = useId();
-  return (
-    <Alert variant="danger" className="border-danger-200 items-start rounded-xl border px-4 py-3.5">
-      <AlertDescription className="gap-2.5">
-        <strong className="font-semibold break-words">{`${target.name} looks like a production environment.`}</strong>
-        <Label htmlFor={id} className="cursor-pointer items-start leading-snug pointer-coarse:min-h-11 pointer-coarse:items-center">
-          {/* The pseudo-element grows the tap target to 44px on touch screens without shifting the layout. */}
-          <Checkbox
-            id={id}
-            className="relative mt-px size-[18px] bg-white pointer-coarse:mt-0 pointer-coarse:after:absolute pointer-coarse:after:-inset-3.5"
-            checked={checked}
-            onCheckedChange={(c) => onChange(c === true)}
-          />
-          <span className="break-words">{`I understand this writes to ${target.name}`}</span>
-        </Label>
-      </AlertDescription>
-    </Alert>
-  );
-}
-
 /**
- * Whether Start needs the target's name typed: a production target, or a row that replaces everything below an item there
- * (the only rule that deletes). `trees`: the rows as they write (none for a one-language copy, which deletes nothing).
+ * Whether Start needs the target's name typed: a production target, one whose settings couldn't be read (it may be
+ * production), or a row that replaces everything below an item there (the only rule that deletes). `trees`: the rows as
+ * they write (none for a one-language copy, which deletes nothing).
  */
 export const needsTypedConfirm = (target: Env | undefined, trees: DataTree[]): boolean =>
-  needsProdConfirm(target) || (!!target && trees.some((t) => t.mergeStrategy === 'OverrideExistingTree'));
+  needsProdConfirm(target) || (!!target && (target.settings === 'failed' || trees.some((t) => t.mergeStrategy === 'OverrideExistingTree')));
 
 type TypedConfirmProps = { target: Env; trees: DataTree[]; onChange(confirmed: boolean): void };
 
@@ -69,6 +47,9 @@ export function TypedConfirm({ target, trees, onChange }: TypedConfirmProps) {
           <strong className="font-semibold break-words">
             {target.role === 'prod' ? `${target.name} is marked as production.` : `${target.name} looks like a production environment.`}
           </strong>
+        )}
+        {target.settings === 'failed' && !needsProdConfirm(target) && (
+          <strong className="font-semibold break-words">{`${target.name}'s settings couldn't be read, so it's treated as production.`}</strong>
         )}
         {deletes && (
           <strong className="font-semibold break-words">{`"Replace it and everything below" deletes items on ${target.name} that the source doesn't have.`}</strong>

@@ -98,6 +98,9 @@ export function usePreflights(
     for (const target of targets) void run(target);
     return () => {
       live.current = null;
+      // The results go with the key: the same route and list coming back (Try again) are checked afresh, so the drift
+      // check at Start compares with what the target holds now.
+      setResult(undefined);
     };
     // The key stands for the source, targets, list and language.
     // eslint-disable-next-line react-hooks/exhaustive-deps

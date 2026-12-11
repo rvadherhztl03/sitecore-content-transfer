@@ -172,7 +172,7 @@ function SavedTransfers({ client, envs, onOpen }: { client: SdkClient; envs: Env
                     className="pointer-coarse:h-11"
                     aria-label={`Open ${t.name}`}
                     onClick={() =>
-                      onOpen({ step: 1, sourceId: t.sourceId, targetIds: t.targetIds, trees: t.trees, language: t.language, backup: t.backup, publish: t.publish })
+                      onOpen({ step: 1, sourceId: t.sourceId, targetIds: t.targetIds, trees: t.trees, language: t.language })
                     }
                   >
                     Open
