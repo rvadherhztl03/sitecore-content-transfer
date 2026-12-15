@@ -22,13 +22,11 @@ export async function POST(request: Request) {
   // Dynamic Server-Side Token Generation
   let sourceToken = '';
   console.log(`[API Get Children] Entering children query handler. parentId: ${parentId}, resolved parent: ${parent}, isDemo: ${isDemo}`);
-  try {
-    console.log(`[API Get Children] Calling getOAuthToken for Client ID: ${sourceClientId}`);
-    sourceToken = await getOAuthToken(sourceAuthority, sourceClientId, sourceClientSecret, sourceAudience);
-    console.log(`[API Get Children] Token successfully retrieved. Length: ${sourceToken?.length || 0}`);
-  } catch (err) {
-    console.error(`[API Get Children] Token retrieval failed:`, err);
-    if (!isDemo) {
+  if (!isDemo) {
+    try {
+      sourceToken = await getOAuthToken(sourceAuthority, sourceClientId, sourceClientSecret, sourceAudience);
+    } catch (err) {
+      console.error(`[API Get Children] Token retrieval failed:`, err);
       return NextResponse.json({ error: `Authentication failed: ${err instanceof Error ? err.message : String(err)}` }, { status: 401 });
     }
   }
@@ -121,7 +119,7 @@ export async function POST(request: Request) {
 
         const nodes = item.children?.nodes || [];
         console.log(`[API Get Children] Found ${nodes.length} children nodes.`);
-        const formattedChildren = nodes.map((child: any) => ({
+        const formattedChildren = nodes.map((child: { itemId: string; name: string; path: string; children?: { nodes?: unknown[] } }) => ({
           id: child.itemId,
           name: child.name,
           path: child.path,

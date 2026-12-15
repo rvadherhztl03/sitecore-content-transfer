@@ -414,7 +414,7 @@ describe('PreflightNotes languages', () => {
     const { client } = create();
     const { rerender } = render(<PreflightNotes preflight={withExtra({ languages: [FR] })} source={DEV} target={QA} client={client} writeConfirmed={false} />);
     expect(screen.getByRole('button', { name: 'Add it to Acme · QA' })).toBeDisabled();
-    expect(screen.getByRole('note', { name: "Language Acme · QA doesn't have" })).toHaveTextContent('To add it, first tick "I understand this writes to Acme · QA" below.');
+    expect(screen.getByRole('note', { name: "Language Acme · QA doesn't have" })).toHaveTextContent('To add it, first confirm the write to Acme · QA below.');
     rerender(<PreflightNotes preflight={withExtra({ languages: [FR] })} source={DEV} target={QA} client={client} writeConfirmed />);
     expect(screen.getByRole('button', { name: 'Add it to Acme · QA' })).toBeEnabled();
     expect(screen.queryByText(/first tick/)).not.toBeInTheDocument();

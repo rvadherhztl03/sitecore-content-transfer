@@ -3,6 +3,7 @@ import type { Preflight } from '@/components/transfer/usePreflight';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { addLanguages, type LanguageFailure, type MissingLanguage } from '@/lib/checks';
+import type { Drift } from '@/lib/drift';
 import { Icon } from '@/lib/icon';
 import { nameOf } from '@/lib/queue';
 import type { Env, SdkClient } from '@/lib/sdk';
@@ -106,7 +107,7 @@ function LanguagesNote({ languages, source, target, client, writeConfirmed, rech
           ? `${target.name} doesn't have ${listOf(languages.map((l) => l.label))}, so nothing can be copied in it. Add it first: Start stays off until then.`
           : `${source.name} has ${listOf(languages.map((l) => l.label))}. ${target.name} doesn't, so versions of your items in ${many ? 'those languages' : 'that language'} may not show there until you add ${many ? 'them' : 'it'}.`}
       </span>
-      {client && !writeConfirmed && <span>{`To add ${many ? 'them' : 'it'}, first tick "I understand this writes to ${target.name}" below.`}</span>}
+      {client && !writeConfirmed && <span>{`To add ${many ? 'them' : 'it'}, first confirm the write to ${target.name} below.`}</span>}
       {failed.map((f) => (
         <span key={f.label} role="alert" className="break-words">{`Couldn't add ${f.label}: ${f.error.replace(/\.?$/, '.')}`}</span>
       ))}
@@ -134,6 +135,46 @@ type NotesProps = {
    */
   languageCopy?: string;
 };
+
+const DRIFT_TEXT: Record<Drift['change'], string> = {
+  added: 'added',
+  deleted: 'deleted',
+  replaced: 'replaced by a different item',
+  edited: 'edited',
+};
+
+/**
+ * What changed on the target since Review read it, found when Start was pressed: Start stays blocked until the check runs
+ * again (`recheck`), which takes this note away.
+ */
+export function DriftNote({ target, drift, recheck }: { target: Env; drift: Drift[]; recheck?(): Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      await recheck?.();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Note
+      tone="danger"
+      title={`Changed on ${target.name} since you reviewed`}
+      action={recheck && <Action label={busy ? 'Checking again…' : 'Re-run checks'} onClick={run} disabled={busy} />}
+    >
+      <span>Someone changed these items after the checks ran. Run the checks again and look at the results before you start.</span>
+      <ul className="flex flex-col gap-1">
+        {drift.map((d) => (
+          <li key={d.itemPath} className="break-words">
+            <span className={PATH}>{d.itemPath}</span>
+            {` · ${DRIFT_TEXT[d.change]}`}
+          </li>
+        ))}
+      </ul>
+    </Note>
+  );
+}
 
 /**
  * The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks

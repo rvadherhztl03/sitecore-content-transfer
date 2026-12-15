@@ -10,17 +10,39 @@ import type { DataTree, MergeStrategy, Scope } from '@/lib/transfer';
 import { mdiClose } from '@mdi/js';
 import { useRef, useState } from 'react';
 
-/** `languageMode`: a one-language copy, which has no "If it exists" choice (it only adds or updates versions). */
-type Props = { trees: DataTree[]; onChange(trees: DataTree[]): void; disabled?: boolean; languageMode?: boolean };
+/**
+ * `languageMode`: a one-language copy, which has no "If it exists" choice (it only adds or updates versions).
+ * `onSaveAs`: offers "Save as transfer…", which asks for a name and saves the route and list under it.
+ */
+type Props = { trees: DataTree[]; onChange(trees: DataTree[]): void; disabled?: boolean; languageMode?: boolean; onSaveAs?(name: string): Promise<void> };
 
 const BTN = 'h-9 rounded-lg px-3 pointer-coarse:h-11';
 
-export function SelectionQueue({ trees, onChange, disabled, languageMode }: Props) {
+export function SelectionQueue({ trees, onChange, disabled, languageMode, onSaveAs }: Props) {
   const [path, setPath] = useState('');
   const [error, setError] = useState<string | null>(null);
   // What loading a module file skipped or approximated.
   const [note, setNote] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // "Save as transfer…": the name being typed (null: closed), and how the last save went.
+  const [saveName, setSaveName] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const saveAs = async () => {
+    const name = saveName?.trim();
+    if (!name || !onSaveAs) return;
+    setSaving(true);
+    try {
+      await onSaveAs(name);
+      setSaveName(null);
+      setSaved({ ok: true, text: `Saved “${name}”. Open it from Saved transfers on Home.` });
+    } catch (e) {
+      setSaved({ ok: false, text: `Couldn't save “${name}”: ${e instanceof Error ? e.message : String(e)}` });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const add = (incoming: DataTree[]) => {
     const merged = mergeTrees(trees, incoming);
@@ -61,7 +83,7 @@ export function SelectionQueue({ trees, onChange, disabled, languageMode }: Prop
               {trees.length}
             </span>
           </h2>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             <Button type="button" variant="outline" size="sm" className={BTN} disabled={disabled} onClick={() => fileRef.current?.click()}>
               Import list
             </Button>
@@ -85,6 +107,21 @@ export function SelectionQueue({ trees, onChange, disabled, languageMode }: Prop
             >
               Save list
             </Button>
+            {onSaveAs && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className={BTN}
+                disabled={disabled || trees.length === 0}
+                onClick={() => {
+                  setSaved(null);
+                  setSaveName('');
+                }}
+              >
+                Save as transfer…
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -100,6 +137,37 @@ export function SelectionQueue({ trees, onChange, disabled, languageMode }: Prop
             </Button>
           </div>
         </div>
+        {saveName !== null && (
+          <form
+            className="flex gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveAs();
+            }}
+          >
+            <Input
+              autoFocus
+              aria-label="Transfer name"
+              placeholder="Name this transfer"
+              className="rounded-lg text-sm pointer-coarse:h-11"
+              value={saveName}
+              maxLength={100}
+              onChange={(e) => setSaveName(e.target.value)}
+              onKeyDown={(e) => e.key === 'Escape' && setSaveName(null)}
+            />
+            <Button type="submit" size="sm" className="h-10 rounded-lg px-3.5 pointer-coarse:h-11" disabled={saving || !saveName.trim()}>
+              {saving ? 'Saving…' : 'Save'}
+            </Button>
+            <Button type="button" variant="outline" size="sm" className="h-10 rounded-lg px-3.5 pointer-coarse:h-11" onClick={() => setSaveName(null)}>
+              Cancel
+            </Button>
+          </form>
+        )}
+        {saved && (
+          <p role="status" className={`text-sm break-words ${saved.ok ? 'text-success-700' : 'text-danger-600'}`}>
+            {saved.text}
+          </p>
+        )}
         <div className="flex gap-2">
           <Input
             aria-label="Add by path"

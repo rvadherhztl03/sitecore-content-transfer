@@ -3,14 +3,13 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import MigrationDashboard from './MigrationDashboard';
+import type { MigrationCallbacks, MigrationConfig } from '@/utils/migrationService';
 
 vi.mock('@/utils/migrationService', () => {
   return {
     MigrationService: class {
-      private config: any;
-      private callbacks: any;
-      constructor(config: any, callbacks: any) {
-        this.config = config;
+      private callbacks: MigrationCallbacks;
+      constructor(_config: MigrationConfig, callbacks: MigrationCallbacks) {
         this.callbacks = callbacks;
       }
       async runMigration() {
@@ -32,7 +31,7 @@ vi.mock('@/utils/migrationService', () => {
         this.callbacks.onProgress(100);
         return true;
       }
-      async runPackageImportFlow(fileBuffer: ArrayBuffer) {
+      async runPackageImportFlow() {
         this.callbacks.onLog('Mock upload package', 'info');
         this.callbacks.onStepChange(0, 'running');
         this.callbacks.onProgress(25);
@@ -230,6 +229,51 @@ describe('MigrationDashboard', () => {
     expect(storedUpdated.sourceHost).toBe('https://src-modified.com');
   });
 
+  it('never writes client secrets to localStorage and wipes ones stored by older versions', () => {
+    const store: Record<string, string> = {
+      sitecore_sync_credentials: JSON.stringify({ sourceHost: 'https://old.com', sourceClientId: 'id', sourceClientSecret: 'old-src-secret', targetClientSecret: 'old-tgt-secret' }),
+      sitecore_sync_profiles: JSON.stringify([{ id: 'p1', name: 'Old', host: 'https://h.com', clientId: 'c', clientSecret: 'old-profile-secret', authority: 'a', audience: 'b', envType: 'dev' }]),
+    };
+    Object.defineProperty(window, 'localStorage', {
+      value: {
+        getItem: (key: string) => store[key] ?? null,
+        setItem: (key: string, value: string) => { store[key] = value; },
+        removeItem: (key: string) => { delete store[key]; },
+      },
+      writable: true,
+    });
+
+    render(<MigrationDashboard />);
+
+    // Old secrets are gone from storage and not loaded into the form; non-secret fields still load.
+    expect(Object.values(store).join()).not.toMatch(/old-.*secret/);
+    expect(screen.getByPlaceholderText('https://source-cm-host.com')).toHaveValue('https://old.com');
+    expect(screen.getByPlaceholderText('Source OAuth Client Secret...')).toHaveValue('');
+
+    // Typing a secret and updating keeps it in memory only.
+    fireEvent.change(screen.getByPlaceholderText('Source OAuth Client Secret...'), { target: { value: 'new-secret' } });
+    fireEvent.change(screen.getByPlaceholderText('https://source-cm-host.com'), { target: { value: 'https://new.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /Update My Credentials/ }));
+    expect(JSON.parse(store.sitecore_sync_credentials).sourceHost).toBe('https://new.com');
+    expect(Object.values(store).join()).not.toContain('new-secret');
+    expect(screen.getByPlaceholderText('Source OAuth Client Secret...')).toHaveValue('new-secret');
+  });
+
+  it('opens with nothing saved when storage is blocked', () => {
+    Object.defineProperty(window, 'localStorage', {
+      value: {
+        getItem: () => {
+          throw new Error('SecurityError');
+        },
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      writable: true,
+    });
+    render(<MigrationDashboard />);
+    expect(screen.getByPlaceholderText('https://source-cm-host.com')).toHaveValue('');
+  });
+
   it('swaps source and target connection credentials when Swap button is clicked', () => {
     render(<MigrationDashboard />);
 
@@ -272,10 +316,12 @@ describe('MigrationDashboard', () => {
     // 2. Create Profile
     fireEvent.change(screen.getByPlaceholderText('e.g., QA Environment'), { target: { value: 'QA Profile' } });
     fireEvent.change(screen.getByPlaceholderText('https://xmc-env-cm.sitecorecloud.io'), { target: { value: 'https://xmc-qa-env.sitecorecloud.io' } });
+    fireEvent.change(screen.getByPlaceholderText('Client Secret...'), { target: { value: 'profile-secret' } });
 
     // Click Add Profile
     const addProfileBtn = screen.getByRole('button', { name: 'Add Profile' });
     fireEvent.click(addProfileBtn);
+    expect(store['sitecore_sync_profiles']).not.toContain('profile-secret');
 
     // Verify profile is listed
     expect(screen.getAllByText('QA Profile')[0]).toBeInTheDocument();

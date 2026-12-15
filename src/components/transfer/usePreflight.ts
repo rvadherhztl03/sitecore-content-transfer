@@ -1,4 +1,5 @@
 import { scanLanguages, scanLocks, scanWorkflow, type LockedItem, type MissingLanguage, type UnapprovedItem } from '@/lib/checks';
+import { findDrift, type Drift } from '@/lib/drift';
 import { runPreflight, type ItemCheck } from '@/lib/preflight';
 import { scanDefinitions, scanRelated, type Definition, type RelatedItem } from '@/lib/related';
 import type { Env, SdkClient } from '@/lib/sdk';
@@ -97,6 +98,9 @@ export function usePreflights(
     for (const target of targets) void run(target);
     return () => {
       live.current = null;
+      // The results go with the key: the same route and list coming back (Try again) are checked afresh, so the drift
+      // check at Start compares with what the target holds now.
+      setResult(undefined);
     };
     // The key stands for the source, targets, list and language.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -105,6 +109,39 @@ export function usePreflights(
   if (!key) return undefined;
   const values = result?.key === key ? result.values : {};
   return Object.fromEntries(targets.map((t) => [t.id, values[t.id] ?? { status: 'checking' }]));
+}
+
+/**
+ * The drift check at Start: `pass` reads the picked items on each target again and resolves false when any changed since
+ * that target's finished pre-flight check (a target whose check didn't finish is skipped). `found(preflights)` gives
+ * what changed, per target id, while the check it compared with is still the one on show: re-running a target's check
+ * (or changing the list) clears its list. A target that can't be read again counts as unchanged.
+ */
+export function useDrift(client: SdkClient | null) {
+  const [checking, setChecking] = useState(false);
+  const [seen, setSeen] = useState<Record<string, { against: Preflight; drift: Drift[] }>>({});
+
+  const pass = async (preflights: Record<string, Preflight> | undefined, targets: Env[]): Promise<boolean> => {
+    const done = targets.flatMap((t) => {
+      const p = preflights?.[t.id];
+      return p?.status === 'done' ? [{ t, p }] : [];
+    });
+    if (!client || !done.length) return true;
+    setChecking(true);
+    try {
+      // ponytail: a failed re-read doesn't block Start, as a failed pre-flight check doesn't.
+      const drifts = await Promise.all(done.map(({ t, p }) => findDrift(client, t, p.checks).catch((): Drift[] => [])));
+      setSeen(Object.fromEntries(done.map(({ t, p }, i) => [t.id, { against: p, drift: drifts[i] }])));
+      return drifts.every((d) => !d.length);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const found = (preflights: Record<string, Preflight> | undefined): Record<string, Drift[]> =>
+    Object.fromEntries(Object.entries(seen).filter(([id, s]) => s.drift.length && preflights?.[id] === s.against).map(([id, s]) => [id, s.drift]));
+
+  return { checking, pass, found };
 }
 
 /** usePreflights for one target. */

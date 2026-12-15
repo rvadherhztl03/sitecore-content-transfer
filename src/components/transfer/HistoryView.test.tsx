@@ -43,10 +43,10 @@ async function seeded() {
   return store;
 }
 
-function setup(gql: (p: any) => FakeReply | Promise<FakeReply>) {
+function setup(gql: (p: any) => FakeReply | Promise<FakeReply>, props: Partial<React.ComponentProps<typeof HistoryView>> = {}) {
   const { client, calls } = fakeClient({ [GQL]: gql });
   const onHome = vi.fn();
-  render(<HistoryView client={client} envs={[QA, DEV]} onHome={onHome} />);
+  render(<HistoryView client={client} envs={[QA, DEV]} onHome={onHome} {...props} />);
   return { calls, onHome };
 }
 
@@ -128,5 +128,51 @@ describe('HistoryView', () => {
     expect(screen.getByRole('status', { name: 'Loading history' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(onHome).toHaveBeenCalled();
+  });
+
+  describe('Run again and Send to another environment', () => {
+    const open = async (onOpen = vi.fn()) => {
+      setup(historyReply(await seeded()), { onOpen });
+      const rows = within(await runs()).getAllByRole('group');
+      return { onOpen, rows };
+    };
+
+    it('reopens a transfer into this environment on Content, or with no target on Route', async () => {
+      const { onOpen, rows } = await open();
+      fireEvent.click(within(rows[0]).getByRole('button', { name: 'Run again' }));
+      expect(onOpen).toHaveBeenLastCalledWith({ sourceId: DEV.id, trees: NEWER.items, language: undefined, targetIds: [QA.id], step: 1 });
+      fireEvent.click(within(rows[0]).getByRole('button', { name: 'Send to another environment' }));
+      expect(onOpen).toHaveBeenLastCalledWith({ sourceId: DEV.id, trees: NEWER.items, language: undefined, targetIds: [], step: 0 });
+    });
+
+    it('is not offered for an install, a source this app no longer reaches, or a run without a list', async () => {
+      const store = historyStore('ctx-qa');
+      const { client } = fakeClient({ [GQL]: historyReply(store) });
+      await addEntry(client, QA, OLDER);
+      await addEntry(client, QA, { ...NEWER, id: 'gone00000', source: 'Gone', sourceId: 'gone' });
+      await addEntry(client, QA, { ...NEWER, id: 'empty0000', items: [] });
+      setup(historyReply(store), { onOpen: vi.fn() });
+      await runs();
+      expect(screen.queryByRole('button', { name: 'Run again' })).not.toBeInTheDocument();
+    });
+
+    it('keeps the language of a language copy, and is not offered without onOpen', async () => {
+      const store = historyStore('ctx-qa');
+      const { client } = fakeClient({ [GQL]: historyReply(store) });
+      await addEntry(client, QA, { ...NEWER, kind: 'language', language: 'de' });
+      const onOpen = vi.fn();
+      setup(historyReply(store), { onOpen });
+      fireEvent.click(within(await runs()).getByRole('button', { name: 'Run again' }));
+      expect(onOpen.mock.calls[0][0]).toMatchObject({ language: 'de' });
+    });
+  });
+
+  it('opens on the given environment and reports the one shown', async () => {
+    const onEnvChange = vi.fn();
+    setup(historyReply(await seeded()), { initialEnvId: DEV.id, onEnvChange });
+    expect(screen.getByRole('radio', { name: /Acme · Development/ })).toBeChecked();
+    expect(onEnvChange).toHaveBeenLastCalledWith(DEV.id);
+    fireEvent.click(screen.getByRole('radio', { name: /Acme · QA/ }));
+    expect(onEnvChange).toHaveBeenLastCalledWith(QA.id);
   });
 });

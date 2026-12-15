@@ -5,9 +5,10 @@ export type FakeReply = { data?: unknown; status?: number; headers?: Record<stri
 type Handler = (params: any) => FakeReply | Promise<FakeReply>;
 
 export function fakeClient(handlers: Record<string, Handler>) {
-  const calls: { kind: 'query' | 'mutate'; key: string; params: any }[] = [];
-  const run = async (kind: 'query' | 'mutate', key: string, opts?: { params?: unknown }) => {
-    calls.push({ kind, key, params: opts?.params });
+  // `timeoutMs`: the request's own timeout, when the call set one.
+  const calls: { kind: 'query' | 'mutate'; key: string; params: any; timeoutMs?: number }[] = [];
+  const run = async (kind: 'query' | 'mutate', key: string, opts?: { params?: unknown; timeoutMs?: number }) => {
+    calls.push({ kind, key, params: opts?.params, ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
     const handler = handlers[key];
     if (!handler) throw new Error(`unexpected call ${key}`);
     let reply: FakeReply;
@@ -26,7 +27,7 @@ export function fakeClient(handlers: Record<string, Handler>) {
   return { client, calls };
 }
 
-type Found = { id: string; children?: { id: string; name: string }[] };
+type Found = { id: string; rev?: string; children?: { id: string; name: string }[] };
 
 /**
  * Answers the pre-flight GraphQL query (src/lib/preflight.ts): `find(contextId, path)` gives the item at that path in that
@@ -36,13 +37,13 @@ export const preflightReply = (find: (contextId: string, path: string) => Found 
   const data: Record<string, unknown> = {};
   for (const [k, path] of Object.entries(p.body.variables as Record<string, string>)) {
     const it = find(p.query.sitecoreContextId, path);
-    data[k] = !it ? null : k.startsWith('c') ? { children: { nodes: (it.children ?? []).map((c) => ({ itemId: c.id, name: c.name })) } } : { itemId: it.id };
+    data[k] = !it ? null : k.startsWith('c') ? { children: { nodes: (it.children ?? []).map((c) => ({ itemId: c.id, name: c.name })) } } : { itemId: it.id, ...(it.rev && { r: { value: it.rev } }) };
   }
   return { data: { data } };
 };
 
-/** Whether a GraphQL call is the pre-flight query. */
-export const isPreflight = (p: any) => typeof p?.body?.query === 'string' && p.body.query.startsWith('query Preflight');
+/** Whether a GraphQL call is the pre-flight query, or the drift check at Start (src/lib/drift.ts), which reads its `p…` aliases again. */
+export const isPreflight = (p: any) => typeof p?.body?.query === 'string' && /^query (Preflight|Drift)\b/.test(p.body.query);
 
 /** `template` is the item's template ID. */
 export type RelatedFake = { id: string; path: string; name?: string; fields?: Record<string, string>; renderings?: string; final?: string; template?: string };

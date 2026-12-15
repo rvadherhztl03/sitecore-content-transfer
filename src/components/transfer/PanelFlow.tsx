@@ -1,12 +1,13 @@
 import { ONE_ENV, cancelNote, treeWarning } from '@/components/transfer/copy';
-import { EnvBadge } from '@/components/transfer/EnvironmentCards';
+import { BLOCKED_REASON, EnvBadge, SettingsAlert } from '@/components/transfer/EnvironmentCards';
 import { ChangesToggle, FieldDiff } from '@/components/transfer/FieldDiff';
 import { Logo } from '@/components/transfer/Logo';
-import { PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
+import { DriftNote, PreflightNotes, PreflightStatus } from '@/components/transfer/Preflight';
 import { backupName, download } from '@/components/transfer/download';
-import { BackupChoice, ProdConfirm, PublishChoice, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import { BackupChoice, PublishChoice, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { RunView } from '@/components/transfer/RunView';
-import { usePreflight } from '@/components/transfer/usePreflight';
+import { settingsStop, useEnvSettings } from '@/components/transfer/useEnvSettings';
+import { useDrift, usePreflight } from '@/components/transfer/usePreflight';
 import { useRun } from '@/components/transfer/useRun';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
@@ -25,7 +26,7 @@ import { DATABASE, IMPORT_STEP, IMPORT_STEPS, TRANSFER_STEPS, backupTreesFor, ru
 import { cn } from '@/lib/utils';
 import { useEnvironments } from '@/utils/hooks/useEnvironments';
 import { mdiArrowRight } from '@mdi/js';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 const NO_PAGE = 'Open a page in the Pages editor to send it.';
 // The Pages panel is about one page, so "item" becomes "page" here.
@@ -43,7 +44,7 @@ const TRIGGER =
   'w-full rounded-[10px] data-[size=default]:h-11 *:data-[slot=select-value]:block *:data-[slot=select-value]:truncate';
 
 type Page = { name?: string; path: string };
-type Option = { value: string; label: string };
+type Option = { value: string; label: string; disabled?: boolean };
 
 function Field({
   id,
@@ -71,7 +72,7 @@ function Field({
         </SelectTrigger>
         <SelectContent className="max-w-(--radix-select-content-available-width)">
           {options.map((o) => (
-            <SelectItem key={o.value} value={o.value} title={o.label}>
+            <SelectItem key={o.value} value={o.value} title={o.label} disabled={o.disabled}>
               {o.label}
             </SelectItem>
           ))}
@@ -131,7 +132,12 @@ type Props = { client: SdkClient | null; pageName?: string; pagePath?: string };
  * change what was confirmed; the latest page applies once it is closed.
  */
 export function PanelFlow({ client, pageName, pagePath }: Props) {
-  const { envs, loading, error, retry } = useEnvironments(client);
+  const { envs: granted, loading, error, retry } = useEnvironments(client);
+  // Each environment with its own settings (role, blocked as a target).
+  const { envs, failed, retry: retrySettings, reload } = useEnvSettings(client, granted);
+  // Why the last Start stopped short after reading the target's settings again.
+  const [startError, setStartError] = useState<string>();
+  const drift = useDrift(client);
   const [sourceId, setSourceId] = useState<string>();
   const [targetId, setTargetId] = useState<string>();
   const [scope, setScope] = useState<Scope>('ItemAndDescendants');
@@ -161,13 +167,21 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const source = envs.find((e) => e.id === sourceId);
   const picked = envs.find((e) => e.id === targetId);
   const same = !!source && picked?.id === source.id;
-  const target = same ? undefined : picked;
+  const target = same || picked?.blockAsTarget ? undefined : picked;
   const routeOk = !!source && !!target;
   const page = held ?? (pagePath ? { name: pageName, path: pagePath } : undefined);
   const prodChecked = !!target && prodFor === target.id;
   const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages');
-  const canStart = !!held && routeOk && !(needsProdConfirm(target) && !prodChecked);
   const dataTrees: DataTree[] = held ? [...extra, { itemPath: held.path, scope, mergeStrategy: merge }] : [];
+  // A target whose settings are still being read may turn out to be blocked or production: Start waits for them.
+  const confirmed = !!held && routeOk && target.settings !== 'loading' && !(needsTypedConfirm(target, dataTrees) && !prodChecked);
+  const canStart = confirmed && !drift.checking;
+  // What Start is checked against once its reads are back: anything changed on the review meanwhile needs Start again.
+  const sent = JSON.stringify([target?.id, dataTrees]);
+  const latest = useRef({ confirmed, sent });
+  useEffect(() => {
+    latest.current = { confirmed, sent };
+  });
   const preflight = usePreflight(client, held && !run ? source : undefined, target, dataTrees);
   // Without a finished check (still checking, or it failed), the page is backed up whenever it can be overwritten.
   const backupTrees = backupTreesFor(dataTrees, preflight?.status === 'done' ? preflight.checks : undefined);
@@ -177,6 +191,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const review = () => {
     if (!routeOk || !pagePath) return;
     setProdFor(null);
+    setStartError(undefined);
     setExtra([]);
     setDiffOpen(false);
     setHeld({ name: pageName, path: pagePath });
@@ -191,8 +206,15 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     setScope(next.scope);
     setMerge(next.mergeStrategy);
   };
-  const start = () => {
+  const start = async () => {
     if (!client || !source || !target || !held || !canStart) return;
+    setStartError(undefined);
+    // Blocks when the page changed on the target since its pre-flight check read it, or the target's settings now block
+    // it or ask for its name.
+    const [same, fresh] = await Promise.all([drift.pass({ [target.id]: preflight! }, [target]), reload!([target])]);
+    const stop = settingsStop(fresh, prodFor ? [prodFor] : [], dataTrees);
+    if (stop) return setStartError(stop);
+    if (!same || !latest.current.confirmed || latest.current.sent !== sent) return;
     const backup = backupOn ? backupTrees : [];
     setBackupZip(undefined);
     setWithBackup(backup.length > 0);
@@ -271,6 +293,8 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     );
   } else if (held && target) {
     const replacing = merge === 'OverrideExistingTree';
+    // What changed on the target since the check, found at Start.
+    const changed = drift.found({ [target.id]: preflight! })[target.id];
     // The same page on the target, about to be overwritten: its fields can be compared.
     const diffable = !!client && preflight?.status === 'done' && preflight.checks.get(held.path)?.onTarget === 'same' && merge !== 'KeepExistingItem';
     body = (
@@ -338,8 +362,9 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
           }
         />
         <BackupChoice targets={[target]} available={backupTrees.length > 0} checked={backupOn} onChange={setBackupOn} />
-        <PublishChoice targets={[target]} checked={publishOn} onChange={setPublishOn} />
-        {needsProdConfirm(target) && <ProdConfirm target={target} checked={prodChecked} onChange={(v) => setProdFor(v ? target.id : null)} />}
+        <PublishChoice targets={[target]} checked={publishOn} onChange={setPublishOn} trees={dataTrees} />
+        {needsTypedConfirm(target, dataTrees) && <TypedConfirm target={target} trees={dataTrees} onChange={(v) => setProdFor(v ? target.id : null)} />}
+        {changed && <DriftNote target={target} drift={changed} recheck={preflight?.status === 'done' ? preflight.recheck : undefined} />}
         <p className="text-muted-foreground text-[13px] leading-normal">
           {cancelNote(target.name)}
         </p>
@@ -350,7 +375,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
         <Button type="button" variant="outline" className={cn(BTN, 'flex-1')} onClick={() => setHeld(undefined)}>
           Back
         </Button>
-        <Button type="button" className={cn(BTN, 'flex-1')} disabled={!canStart} onClick={start}>
+        <Button type="button" className={cn(BTN, 'flex-1')} disabled={!canStart} onClick={() => void start()}>
           <Icon path={mdiArrowRight} aria-hidden="true" />
           Start
         </Button>
@@ -358,6 +383,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     );
   } else {
     const options = envs.map((e) => ({ value: e.id, label: e.name }));
+    const targetOptions = envs.map((e) => ({ value: e.id, label: e.blockAsTarget ? `${e.name} (blocked as a target)` : e.name, disabled: e.blockAsTarget }));
     body = (
       <>
         <PageCard page={page} />
@@ -383,8 +409,9 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
         ) : (
           <>
             <Field id="panel-from" label="From" value={source?.id} options={options} onChange={setSourceId} />
-            <Field id="panel-to" label="To" value={picked?.id} options={options} onChange={setTargetId}>
+            <Field id="panel-to" label="To" value={picked?.id} options={targetOptions} onChange={setTargetId}>
               {same && <p className="text-danger-600 text-xs">From and To must be different environments.</p>}
+              {!same && picked?.blockAsTarget && <p className="text-danger-600 text-xs">{BLOCKED_REASON}.</p>}
             </Field>
             <Field id="panel-scope" label="Include" value={scope} options={PANEL_SCOPES} onChange={(v) => changeScope(v as Scope)} />
             <Field
@@ -420,7 +447,15 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
         <Logo className="size-[30px] shrink-0" />
         <h1 className="text-[15px] font-semibold">Send this page</h1>
       </header>
-      <main className="flex flex-1 flex-col gap-[18px] p-[18px]">{body}</main>
+      <main className="flex flex-1 flex-col gap-[18px] p-[18px]">
+        {!run && <SettingsAlert failed={failed} onRetry={retrySettings} />}
+        {!run && startError && (
+          <Alert variant="danger">
+            <AlertDescription className="break-words">{startError}</AlertDescription>
+          </Alert>
+        )}
+        {body}
+      </main>
       {footer}
     </div>
   );
