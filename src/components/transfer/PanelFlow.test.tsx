@@ -3,6 +3,8 @@ import { PanelFlow } from '@/components/transfer/PanelFlow';
 import { TIMING } from '@/lib/transfer';
 import { fakeClient, fieldDiffReply, isFieldDiff, isPreflight, isRelated, preflightReply, relatedReply, type FakeReply, type RelatedFake } from '@/test/fakeClient';
 import { entriesIn, historyReply, historyStore, isHistory, type HistoryStore } from '@/test/fakeHistory';
+import { isSettings, settingsReply } from '@/test/fakeSettings';
+import { SETTINGS_PATH } from '@/lib/settings';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -107,10 +109,17 @@ async function route(from = DEV, to = QA, options: Parameters<typeof setup>[0] =
   return view;
 }
 // Opens the review and waits for its pre-flight check to finish, so Start runs with its result.
+// Types the target's name into its confirmation, which a production target, or "Replace it and everything below" (the
+// default), needs. toReview does it for a target that isn't production; production is left to each test.
+const confirmWrite = (name: string) => {
+  const box = screen.queryByRole('textbox', { name: `Type ${name} to confirm` });
+  if (box) fireEvent.change(box, { target: { value: name } });
+};
 async function toReview(from = DEV, to = QA, options: Parameters<typeof setup>[0] = {}) {
   const view = await route(from, to, options);
   fireEvent.click(send());
   await waitFor(() => expect(screen.queryAllByText(/^Checking/)).toHaveLength(0));
+  if (to !== PROD) confirmWrite(to);
   return view;
 }
 
@@ -276,17 +285,17 @@ describe('PanelFlow', () => {
       const start = () => screen.getByRole('button', { name: 'Start' });
       expect(screen.getByText('Acme Production looks like a production environment.')).toBeInTheDocument();
       expect(start()).toBeDisabled();
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       expect(start()).toBeEnabled();
       click('Back');
       fireEvent.click(send());
-      expect(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' })).not.toBeChecked();
+      expect(screen.getByRole('textbox', { name: 'Type Acme Production to confirm' })).toHaveValue('');
       expect(start()).toBeDisabled();
     });
 
     it('a ticked production box does not carry over to another production target', async () => {
       await toReview(DEV, PROD, { names: [DEV, PROD, 'Acme Prod EU'] });
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Back');
       pick('To', 'Acme Prod EU');
       fireEvent.click(send());
@@ -303,15 +312,93 @@ describe('PanelFlow', () => {
       });
       const add = () => screen.getByRole('button', { name: `Add it to ${PROD}` });
       expect(add()).toBeDisabled();
-      fireEvent.click(screen.getByRole('checkbox', { name: `I understand this writes to ${PROD}` }));
+      confirmWrite(PROD);
       fireEvent.click(add());
       expect(await screen.findByText(`Added French (fr-FR) to ${PROD}.`)).toHaveAttribute('role', 'status');
       expect(created).toEqual([{ languageCode: 'fr', regionCode: 'FR' }]);
     });
 
-    it('a non-production target needs no confirmation', async () => {
-      await toReview();
-      expect(screen.queryByRole('checkbox', { name: /^I understand this writes to/ })).not.toBeInTheDocument();
+    it('a non-production target asks for its name only when the page replaces everything below', async () => {
+      await route();
+      fireEvent.click(send());
+      const start = () => screen.getByRole('button', { name: 'Start' });
+      expect(screen.getByText('"Replace it and everything below" deletes items on Acme · QA that the source doesn\'t have.')).toBeInTheDocument();
+      expect(start()).toBeDisabled();
+      fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' }), { target: { value: 'Acme · Q' } });
+      expect(start()).toBeDisabled();
+      confirmWrite(QA);
+      expect(start()).toBeEnabled();
+      click('Back');
+      pick('If it already exists on Acme · QA', 'Replace this page only');
+      fireEvent.click(send());
+      expect(screen.queryByRole('textbox', { name: /to confirm$/ })).not.toBeInTheDocument();
+      expect(start()).toBeEnabled();
+    });
+  });
+
+  describe('Safety', () => {
+    it("doesn't let an environment blocked in its settings be the target, and follows its configured role", async () => {
+      const base = handlers([DEV, QA, PROD], {})['xmc.authoring.graphql'];
+      const own: Record<string, string> = { [`ctx-${PROD}`]: '{"role":"prod","blockAsTarget":true}', [`ctx-${QA}`]: '{"role":"prod"}' };
+      await route(DEV, QA, {
+        sdk: {
+          'xmc.authoring.graphql': (p) =>
+            isSettings(p) ? settingsReply(own[p.query.sitecoreContextId] ? { [SETTINGS_PATH]: { id: 's', value: own[p.query.sitecoreContextId] } } : {})(p) : base(p),
+        },
+      });
+      fireEvent.keyDown(screen.getByLabelText('To'), { key: 'Enter' });
+      await waitFor(() => expect(screen.getByRole('option', { name: `${PROD} (blocked as a target)` })).toHaveAttribute('aria-disabled', 'true'));
+      fireEvent.click(screen.getByRole('option', { name: QA }));
+      fireEvent.click(send());
+      expect(await screen.findByText('Acme · QA is marked as production.')).toBeInTheDocument();
+    });
+
+    it("reads the target's settings again at Start, and stops when it has just been blocked", async () => {
+      const base = handlers([DEV, QA, PROD], {})['xmc.authoring.graphql'];
+      const own: Record<string, string> = {};
+      const { calls } = await toReview(DEV, QA, {
+        sdk: {
+          'xmc.authoring.graphql': (p) =>
+            isSettings(p) ? settingsReply(own[p.query.sitecoreContextId] ? { [SETTINGS_PATH]: { id: 's', value: own[p.query.sitecoreContextId] } } : {})(p) : base(p),
+        },
+      });
+      own[`ctx-${QA}`] = '{"role":"test","blockAsTarget":true}';
+      click('Start');
+      expect(await screen.findByText('Acme · QA has just been blocked as a target in its settings, so nothing was sent. Pick another target.')).toBeInTheDocument();
+      expect(calls.filter((c) => c.key.startsWith(CT))).toEqual([]);
+      // Back on the form, where it can't be picked.
+      expect(await screen.findByText("Blocked as a target in this environment's settings.")).toBeInTheDocument();
+    });
+
+    it("keeps Start off while the target's settings are being read, and asks for its name when they can't be", async () => {
+      const base = handlers([DEV, QA, PROD], {})['xmc.authoring.graphql'];
+      let answer!: (r: FakeReply) => void;
+      await toReview(DEV, QA, {
+        names: [DEV, QA],
+        find: (ctx, path) => ({ id: path }),
+        sdk: {
+          'xmc.authoring.graphql': (p) =>
+            isSettings(p) && p.query.sitecoreContextId === `ctx-${QA}` ? new Promise<FakeReply>((r) => (answer = r)) : base(p),
+        },
+      });
+      expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled();
+      answer({ status: 500 });
+      expect(await screen.findByText(/Couldn't read the settings of Acme · QA/)).toBeInTheDocument();
+      expect(screen.getByText("Acme · QA's settings couldn't be read, so it's treated as production.")).toBeInTheDocument();
+    });
+
+    it('blocks Start when the page changed on the target since the review, until the checks run again', async () => {
+      let rev = 'r1';
+      const { calls } = await toReview(DEV, QA, { find: (ctx, path) => ({ id: path, rev: ctx === `ctx-${QA}` ? rev : undefined }) });
+      rev = 'r2';
+      click('Start');
+      const note = await screen.findByRole('note', { name: 'Changed on Acme · QA since you reviewed' });
+      expect(note).toHaveTextContent(`${HOME} · edited`);
+      expect(calls.filter((c) => c.key.startsWith(CT))).toEqual([]);
+      fireEvent.click(within(note).getByRole('button', { name: 'Re-run checks' }));
+      await waitFor(() => expect(screen.queryByRole('note', { name: /^Changed on/ })).not.toBeInTheDocument());
+      click('Start');
+      expect(await screen.findByRole('heading', { name: 'Transfer complete' })).toBeInTheDocument();
     });
   });
 
@@ -506,7 +593,7 @@ describe('PanelFlow', () => {
 
     it('a failed run offers Try again, which returns to a fresh review', async () => {
       await toReview(DEV, PROD, { overrides: { getContentTransferStatus: () => ({ data: { State: 'Failed' } }) } });
-      fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme Production' }));
+      confirmWrite(PROD);
       click('Start');
       const heading = await screen.findByRole('heading', { name: 'Transfer failed' });
       await waitFor(() => expect(heading).toHaveFocus());
@@ -517,9 +604,17 @@ describe('PanelFlow', () => {
 
     it('offers Cancel until the import starts, then explains it cannot be cancelled', async () => {
       let release!: () => void;
-      await toReview(DEV, QA, { overrides: { consumeFile: () => new Promise<FakeReply>((r) => (release = () => r({}))) } });
+      let create!: () => void;
+      await toReview(DEV, QA, {
+        overrides: {
+          // Held at its first call, so the run can't pass Cancel before the test looks (Start first checks for drift).
+          createContentTransfer: () => new Promise<FakeReply>((r) => (create = () => r({}))),
+          consumeFile: () => new Promise<FakeReply>((r) => (release = () => r({}))),
+        },
+      });
       click('Start');
-      expect(screen.getByRole('button', { name: 'Cancel transfer' })).toBeInTheDocument();
+      expect(await screen.findByRole('button', { name: 'Cancel transfer' })).toBeInTheDocument();
+      create();
       await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel transfer' })).not.toBeInTheDocument());
       expect(screen.getByText("The import can't be cancelled once it starts.")).toBeInTheDocument();
       release();
@@ -529,7 +624,7 @@ describe('PanelFlow', () => {
     it('Cancel before the import stops the run', async () => {
       const { calls } = await toReview(DEV, QA, { overrides: { getContentTransferStatus: () => ({ data: { State: 'Processing' } }) } });
       click('Start');
-      click('Cancel transfer');
+      fireEvent.click(await screen.findByRole('button', { name: 'Cancel transfer' }));
       expect(await screen.findByRole('heading', { name: 'Transfer failed' })).toBeInTheDocument();
       expect(ofKey(calls, 'saveChunk')).toHaveLength(0);
       // Cancelled while the source was still packaging: only the source has the transfer to clean up.

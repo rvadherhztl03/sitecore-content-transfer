@@ -3,6 +3,7 @@ import type { Preflight } from '@/components/transfer/usePreflight';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { addLanguages, type LanguageFailure, type MissingLanguage } from '@/lib/checks';
+import type { Drift } from '@/lib/drift';
 import { Icon } from '@/lib/icon';
 import { nameOf } from '@/lib/queue';
 import type { Env, SdkClient } from '@/lib/sdk';
@@ -106,7 +107,7 @@ function LanguagesNote({ languages, source, target, client, writeConfirmed, rech
           ? `${target.name} doesn't have ${listOf(languages.map((l) => l.label))}, so nothing can be copied in it. Add it first: Start stays off until then.`
           : `${source.name} has ${listOf(languages.map((l) => l.label))}. ${target.name} doesn't, so versions of your items in ${many ? 'those languages' : 'that language'} may not show there until you add ${many ? 'them' : 'it'}.`}
       </span>
-      {client && !writeConfirmed && <span>{`To add ${many ? 'them' : 'it'}, first tick "I understand this writes to ${target.name}" below.`}</span>}
+      {client && !writeConfirmed && <span>{`To add ${many ? 'them' : 'it'}, first confirm the write to ${target.name} below.`}</span>}
       {failed.map((f) => (
         <span key={f.label} role="alert" className="break-words">{`Couldn't add ${f.label}: ${f.error.replace(/\.?$/, '.')}`}</span>
       ))}
@@ -128,13 +129,57 @@ type NotesProps = {
   onRemoveNotFound?(): void;
   onAddRelated?(): void;
   /**
-   * A one-language copy: the languages note (given only that language) says Start waits for it, and a different item
-   * at a path is skipped rather than added next to it.
+   * A one-language copy, by its language's label: the languages note (given only that language) says Start waits for it,
+   * a check that couldn't tell whether the target has it keeps Start off too, and a different item at a path is skipped
+   * rather than added next to it.
    */
-  languageCopy?: boolean;
+  languageCopy?: string;
 };
 
-/** The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks Start. */
+const DRIFT_TEXT: Record<Drift['change'], string> = {
+  added: 'added',
+  deleted: 'deleted',
+  replaced: 'replaced by a different item',
+  edited: 'edited',
+};
+
+/**
+ * What changed on the target since Review read it, found when Start was pressed: Start stays blocked until the check runs
+ * again (`recheck`), which takes this note away.
+ */
+export function DriftNote({ target, drift, recheck }: { target: Env; drift: Drift[]; recheck?(): Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    try {
+      await recheck?.();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Note
+      tone="danger"
+      title={`Changed on ${target.name} since you reviewed`}
+      action={recheck && <Action label={busy ? 'Checking again…' : 'Re-run checks'} onClick={run} disabled={busy} />}
+    >
+      <span>Someone changed these items after the checks ran. Run the checks again and look at the results before you start.</span>
+      <ul className="flex flex-col gap-1">
+        {drift.map((d) => (
+          <li key={d.itemPath} className="break-words">
+            <span className={PATH}>{d.itemPath}</span>
+            {` · ${DRIFT_TEXT[d.change]}`}
+          </li>
+        ))}
+      </ul>
+    </Note>
+  );
+}
+
+/**
+ * The pre-flight result for the whole list: progress, a clean bill, or one note per kind of problem. Nothing here blocks
+ * Start, except in a language copy, where the target must be known to have the language.
+ */
 export function PreflightNotes(props: NotesProps) {
   // What the languages note added. It stays, and takes focus, when the check that follows takes the note away.
   const [added, setAdded] = useState<string>();
@@ -176,7 +221,14 @@ function Notes({
       </p>
     );
   }
+  // A language copy needs the language there, so not knowing keeps Start off (canCopy).
+  const unchecked = (error: string) => (
+    <Note tone="danger" title={`Couldn't check that ${target.name} has ${languageCopy}.`}>
+      <span className="break-words">{`${error.replace(/\.?$/, '.')} Start stays off until it can.`}</span>
+    </Note>
+  );
   if (preflight.status === 'failed') {
+    if (languageCopy) return unchecked(preflight.error);
     return <Note tone="warning" title={`Couldn't run the pre-flight check on ${target.name}: ${preflight.error}. You can still start.`} />;
   }
 
@@ -342,10 +394,11 @@ function Notes({
           writeConfirmed={writeConfirmed}
           recheck={preflight.recheck}
           onAdded={onLanguagesAdded}
-          required={languageCopy}
+          required={!!languageCopy}
         />
       )}
-      {languagesFailed && <Note tone="warning" title={`Couldn't compare languages for ${target.name}: ${languagesFailed.replace(/\.?$/, '.')} You can still start.`} />}
+      {languagesFailed &&
+        (languageCopy ? unchecked(languagesFailed) : <Note tone="warning" title={`Couldn't compare languages for ${target.name}: ${languagesFailed.replace(/\.?$/, '.')} You can still start.`} />)}
       {otherParents.length > 0 && (
         <Note tone="warning" title={`Different parent items on ${target.name}`}>
           {otherParents.flatMap((c) =>

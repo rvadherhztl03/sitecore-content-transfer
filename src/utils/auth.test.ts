@@ -8,10 +8,22 @@ describe('OAuth Authentication Utility', () => {
     global.fetch = vi.fn();
   });
 
-  it('returns mock token when client ID is missing or is demo credentials', async () => {
-    const token = await getOAuthToken('http://authority.com', 'demo-client-id', 'demo-client-secret');
-    expect(token).toBe('mock-bearer-token-12345');
+  it('throws without calling the authority when client ID or secret is missing', async () => {
+    await expect(getOAuthToken('http://authority.com', '', 'secret')).rejects.toThrow('required');
+    await expect(getOAuthToken('http://authority.com', 'id', '')).rejects.toThrow('required');
     expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('never hands out a mock token for demo credentials', async () => {
+    global.fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 401, text: () => Promise.resolve('nope') });
+    await expect(getOAuthToken('http://authority.com', 'demo-client-id', 'demo-client-secret')).rejects.toThrow('HTTP 401');
+  });
+
+  it('throws (no mock-token fallback) when the authority is unreachable, outside tests too', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    global.fetch = vi.fn().mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    await expect(getOAuthToken('authority.com', 'id', 'secret')).rejects.toThrow('ECONNREFUSED');
+    vi.unstubAllEnvs();
   });
 
   it('makes standard x-www-form-urlencoded POST request to hardcoded sitecorecloud authority defaulting audience', async () => {

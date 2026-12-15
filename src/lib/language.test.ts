@@ -11,13 +11,17 @@ import {
   readLanguage,
   runLanguageCopy,
   sourceItems,
+  type FieldDef,
   type FieldInfo,
   type FieldWrite,
   type LanguageApi,
   type LanguageResult,
   type LanguageRow,
   type SourceItem,
+  WIDE_NOTE,
+  languageDiff,
 } from '@/lib/language';
+import type { FieldValue } from '@/lib/diff';
 import { TIMING, type DataTree, type LogType, type RunCallbacks, type StepStatus } from '@/lib/transfer';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
 
@@ -28,11 +32,19 @@ const ZH = 'zh-CN';
 const R = '/sitecore/content/Acme';
 
 // What the authoring schema offers, as the probe's introspection sees it.
-type Schema = { where: string[]; update: string[]; add?: { name: string; inputs: string[]; arg?: string }; item: string[]; itemField: string[] };
+type Schema = {
+  where: string[];
+  update: string[];
+  add?: { name: string; inputs: string[]; arg?: string };
+  del?: { name: string; inputs: string[] };
+  item: string[];
+  itemField: string[];
+};
 const SCHEMA: Schema = {
   where: ['itemId', 'path', 'language', 'version', 'database'],
   update: ['itemId', 'path', 'language', 'version', 'database', 'fields'],
   add: { name: 'addItemVersion', inputs: ['itemId', 'path', 'language', 'database'] },
+  del: { name: 'deleteItemVersion', inputs: ['itemId', 'path', 'language', 'version', 'database'] },
   item: ['itemId', 'name', 'path', 'version', 'field', 'fields', 'template'],
   itemField: ['name', 'value', 'containsStandardValue'],
 };
@@ -58,6 +70,7 @@ const probeReply = (s: Schema) => (p: any): FakeReply | null => {
                 input('deleteItem', 'DeleteItemInput'),
                 input('updateItem', 'UpdateItemInput'),
                 ...(s.add ? [s.add.arg === undefined ? input(s.add.name, 'AddVersionInput') : { name: s.add.name, args: [{ name: s.add.arg, type: nonNull('String', 'SCALAR') }] }] : []),
+                ...(s.del ? [input(s.del.name, 'DeleteVersionInput')] : []),
               ],
             },
           },
@@ -71,6 +84,7 @@ const probeReply = (s: Schema) => (p: any): FakeReply | null => {
       ItemQueryInput: { inputFields: names(s.where), fields: null },
       UpdateItemInput: { inputFields: names(s.update), fields: null },
       AddVersionInput: { inputFields: names(s.add?.inputs ?? []), fields: null },
+      DeleteVersionInput: { inputFields: names(s.del?.inputs ?? []), fields: null },
       Item: {
         inputFields: null,
         fields: s.item.map((name) =>
@@ -99,6 +113,7 @@ describe('probeLanguageApi', () => {
       itemLanguageArg: true,
       itemVersionField: true,
       addVersion: { name: 'addItemVersion', inputs: ['itemId', 'path', 'language', 'database'] },
+      deleteVersion: { name: 'deleteItemVersion', inputs: ['itemId', 'path', 'language', 'version', 'database'] },
       updateInputs: SCHEMA.update,
       itemFieldFields: ['name', 'value', 'containsStandardValue'],
     });
@@ -110,6 +125,12 @@ describe('probeLanguageApi', () => {
     // Each type is asked for by the name the first query found.
     expect(calls[1].params.body.query).toContain('__type(name: "ItemQueryInput")');
     expect(calls[1].params.body.query).toContain('__type(name: "AddVersionInput")');
+    expect(calls[1].params.body.query).toContain('__type(name: "DeleteVersionInput")');
+  });
+
+  it('finds no delete-version mutation when there is none, or one that cannot name the item and the language', async () => {
+    expect((await probe({ ...SCHEMA, del: undefined })).api.deleteVersion).toBeNull();
+    expect((await probe({ ...SCHEMA, del: { name: 'deleteItemVersion', inputs: ['itemId', 'version'] } })).api.deleteVersion).toBeNull();
   });
 
   it('finds no add-version mutation when there is none, or none that takes an input', async () => {
@@ -136,8 +157,9 @@ describe('missingSupport', () => {
     itemLanguageArg: true,
     itemVersionField: true,
     addVersion: { name: 'addItemVersion', inputs: ['itemId', 'language'] },
+    deleteVersion: null,
     updateInputs: ['itemId', 'language', 'version', 'fields'],
-    itemFieldFields: ['name', 'value'],
+    itemFieldFields: ['name', 'value', 'containsStandardValue'],
   };
 
   it('is empty when everything a copy needs is there', () => {
@@ -152,21 +174,27 @@ describe('missingSupport', () => {
     expect(missingSupport({ ...FULL, updateInputs: ['itemId', 'fields'] })).toEqual(['write fields in a given language']);
     expect(missingSupport({ ...FULL, addVersion: null, updateInputs: ['itemId', 'language', 'fields'] })).toEqual(['add a version in a language']);
   });
+
+  it('keeps a copy off when the API has no standard-value flag: it could not tell an inherited value from a written one', () => {
+    expect(missingSupport({ ...FULL, itemFieldFields: ['name', 'value'] })).toEqual(['tell which fields inherit their standard value']);
+    expect(missingSupport({ ...FULL, itemFieldFields: ['name', 'value', 'isStandardValue'] })).toEqual([]);
+  });
 });
 
 /** One language version of a fake item: its number, field values, and the fields holding their standard value. */
 type Version = { version: number; fields?: Record<string, string>; std?: string[] };
 /**
- * An item in one environment, with its latest version in each language it has one in. A template item also has its base
- * templates, its standard values item and its field definitions (`shared`, `type`).
+ * An item in one environment, with its latest version in each language it has one in, and its shared fields' values,
+ * one for all languages (as Sitecore keeps them). A template item also has its base templates and its field
+ * definitions (`shared`, `type`); each environment has its own templates.
  */
 type Fake = {
   id: string;
   path: string;
   template?: string;
   langs?: Record<string, Version>;
+  shared?: Record<string, string>;
   base?: string[];
-  sv?: string;
   defs?: Record<string, { shared?: boolean; type?: string }>;
 };
 type World = Record<string, Fake[]>;
@@ -189,11 +217,24 @@ const indexOf = (items: Fake[]) => {
 };
 const find = (items: Fake[], by: string, value: string) => indexOf(items).byKey.get(by === 'path' ? `path ${value.toLowerCase()}` : `itemId ${normId(value)}`);
 
-// A template item as the field read sees it: its base templates and standard values item, and one section of field definitions.
+/** Whether `template` (on that environment, through its base templates, the nearest definition winning) shares `name`. */
+const sharedBy = (items: Fake[], template: string | undefined, name: string, seen = new Set<string>()): boolean | undefined => {
+  const t = template === undefined ? undefined : find(items, 'itemId', template);
+  if (!t || seen.has(t.id)) return undefined;
+  seen.add(t.id);
+  const own = Object.entries(t.defs ?? {}).find(([n]) => n.toLowerCase() === name.toLowerCase());
+  if (own) return !!own[1].shared;
+  for (const b of t.base ?? []) {
+    const found = sharedBy(items, b, name, seen);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
+
+// A template item as the field read sees it: its base templates, and one section of field definitions.
 const templateNode = (t: Fake) => ({
   itemId: t.id,
   b: { value: (t.base ?? []).map((b) => `{${b.toUpperCase()}}`).join('|') },
-  sv: { value: t.sv ? `{${t.sv.toUpperCase()}}` : '' },
   children: {
     nodes: [
       { children: { nodes: Object.entries(t.defs ?? {}).map(([name, d]) => ({ name, shared: { value: d.shared ? '1' : '' }, type: { value: d.type ?? 'Single-Line Text' } })) } },
@@ -204,9 +245,9 @@ const templateNode = (t: Fake) => ({
 
 /**
  * Answers the language copy's reads from per-environment item lists (keyed by context ID), by alias: `r…` an item by path,
- * `c…` its children (the compare walk), `p…` whether a path holds an item, `v…` an item's version in the language (0, or
- * null with `noVersion: null`, when it has none), `f…` its fields in the language (with `containsStandardValue` when
- * asked), `t…` a template, `s…` a standard values item's fields in the language. Anything else is left to `other`.
+ * `c…` its children (the compare walk), `p…` whether a path holds an item (and its template), `v…` an item's version in
+ * the language (0, or null with `noVersion: null`, when it has none), `f…` its fields in the language (its version's,
+ * then its shared ones, with `containsStandardValue` when asked), `t…` a template. Anything else is left to `other`.
  */
 function languageWorld(world: World, opts: { noVersion?: 0 | null; other?: (p: any) => FakeReply | null } = {}) {
   return (p: any): FakeReply => {
@@ -220,7 +261,7 @@ function languageWorld(world: World, opts: { noVersion?: 0 | null; other?: (p: a
       const language: string | undefined = lang && JSON.parse(lang);
       const v = it && language ? it.langs?.[language] : undefined;
       const fields = () => ({
-        nodes: Object.entries(v?.fields ?? {}).map(([name, value]) => ({
+        nodes: Object.entries({ ...v?.fields, ...it?.shared }).map(([name, value]) => ({
           name,
           value,
           ...(q.includes('containsStandardValue') && { containsStandardValue: !!v?.std?.includes(name) }),
@@ -236,9 +277,7 @@ function languageWorld(world: World, opts: { noVersion?: 0 | null; other?: (p: a
               : null
             : alias.startsWith('t')
               ? templateNode(it)
-              : alias.startsWith('s')
-                ? { fields: fields() }
-                : { itemId: it.id, path: it.path };
+              : { itemId: it.id, path: it.path, template: it.template === undefined ? null : { templateId: it.template } };
     }
     return { data: { data } };
   };
@@ -286,12 +325,29 @@ describe('sourceItems', () => {
   });
 
   it(`stops at ${LANGUAGE_LIMIT} items`, async () => {
-    const many: Fake[] = [{ id: 'root', path: R, langs: versions(ZH) }];
-    for (let i = 0; i < LANGUAGE_LIMIT; i++) many.push({ id: `i${i}`, path: `${R}/I${i}`, langs: versions(ZH) });
-    const { items, truncated } = await walk([row(R, 'ItemAndDescendants')], many);
+    // The root, ten folders and `n` items spread over them, fewer than 1,000 to a folder.
+    const many = (n: number): Fake[] => [
+      { id: 'root', path: R, langs: versions(ZH) },
+      ...Array.from({ length: 10 }, (_, f) => ({ id: `f${f}`, path: `${R}/F${f}`, langs: versions(ZH) })),
+      ...Array.from({ length: n }, (_, i) => ({ id: `i${i}`, path: `${R}/F${i % 10}/I${i}`, langs: versions(ZH) })),
+    ];
+    const { items, truncated, wide } = await walk([row(R, 'ItemAndDescendants')], many(LANGUAGE_LIMIT - 10));
     expect(items).toHaveLength(LANGUAGE_LIMIT);
     expect(truncated).toBe(true);
-    expect(await walk([row(R, 'ItemAndDescendants')], many.slice(0, -1))).toMatchObject({ truncated: false });
+    expect(wide).toBe(false);
+    expect(await walk([row(R, 'ItemAndDescendants')], many(LANGUAGE_LIMIT - 11))).toMatchObject({ truncated: false });
+  });
+
+  it('says when a folder gave 1,000 children, the most one read gives, so some may be missing', async () => {
+    const folder = (n: number): Fake[] => [
+      { id: 'root', path: R, langs: versions(ZH) },
+      ...Array.from({ length: n }, (_, i) => ({ id: `i${i}`, path: `${R}/I${i}`, langs: versions(ZH) })),
+    ];
+    const cut = await walk([row(R, 'ItemAndChildren')], folder(1000));
+    expect(cut).toMatchObject({ truncated: true, wide: true });
+    expect(cut.items).toHaveLength(1001);
+    expect(WIDE_NOTE).toBe('A folder has more than 1,000 children; only the first 1,000 were read.');
+    expect(await walk([row(R, 'ItemAndChildren')], folder(999))).toMatchObject({ truncated: false, wide: false });
   });
 
   it('reads master, and only the version check in the language', async () => {
@@ -343,9 +399,15 @@ describe('planTarget', () => {
 
 const info = (name: string, o: Partial<FieldInfo> = {}): FieldInfo => ({ name, value: `${name} value`, shared: false, blob: false, standard: false, ...o });
 
+/** The target's field definitions by lower-case name: each name given, per-language unless `o` says otherwise. */
+const defsOf = (names: string[], o: Record<string, Partial<FieldDef>> = {}) =>
+  new Map(names.map((n) => [n.toLowerCase(), { shared: false, blob: false, ...o[n] }]));
+
 describe('fieldsToWrite', () => {
+  const ALL = ['Title', 'Text', '__Display name', '__Final Renderings', 'Brand', 'Blob', '__Revision', '__Updated', '__Updated by', '__Created', '__Created by', '__Lock'];
+
   it('writes the language\'s versioned and unversioned fields', () => {
-    expect(fieldsToWrite([info('Title'), info('__Display name'), info('__Final Renderings')])).toEqual<FieldWrite[]>([
+    expect(fieldsToWrite([info('Title'), info('__Display name'), info('__Final Renderings')], defsOf(ALL))).toEqual<FieldWrite[]>([
       { name: 'Title', value: 'Title value' },
       { name: '__Display name', value: '__Display name value' },
       { name: '__Final Renderings', value: '__Final Renderings value' },
@@ -354,22 +416,27 @@ describe('fieldsToWrite', () => {
 
   it('never writes shared or blob fields, or the ones Sitecore maintains', () => {
     const never = ['__Revision', '__Updated', '__Updated by', '__Created', '__Created by', '__Lock', '__updated BY'];
-    expect(fieldsToWrite([info('Brand', { shared: true }), info('Blob', { blob: true }), ...never.map((n) => info(n))])).toEqual([]);
+    expect(fieldsToWrite([info('Brand', { shared: true }), info('Blob', { blob: true }), ...never.map((n) => info(n))], defsOf(ALL))).toEqual([]);
   });
 
   it('resets a field holding its standard value, so it keeps inheriting', () => {
-    expect(fieldsToWrite([info('Text', { standard: true, value: 'Default text' })])).toEqual<FieldWrite[]>([{ name: 'Text', reset: true }]);
+    expect(fieldsToWrite([info('Text', { standard: true, value: 'Default text' })], defsOf(ALL))).toEqual<FieldWrite[]>([{ name: 'Text', reset: true }]);
+  });
+
+  it("writes only what the target's own template has as a per-language field", () => {
+    // Versioned on the source; on the target Text is shared, Blob an Attachment, and Summary isn't there at all.
+    const there = defsOf(['title', 'TEXT', 'Blob'], { TEXT: { shared: true }, Blob: { blob: true } });
+    expect(fieldsToWrite([info('Title'), info('Text'), info('Blob'), info('Summary')], there)).toEqual<FieldWrite[]>([{ name: 'Title', value: 'Title value' }]);
   });
 });
 
 describe('readLanguage', () => {
-  // Page inherits Base, which inherits Standard; Page's standard values set Text in Chinese.
+  // Page inherits Base, which inherits Standard.
   const TEMPLATES: Fake[] = [
-    { id: 'tpl-page', path: '/sitecore/templates/Page', base: ['tpl-base'], sv: 'sv-page', defs: { Title: {}, Text: {}, Brand: { shared: true } } },
+    { id: 'tpl-page', path: '/sitecore/templates/Page', base: ['tpl-base'], defs: { Title: {}, Text: {}, Brand: { shared: true } } },
     { id: 'tpl-base', path: '/sitecore/templates/Base', base: ['tpl-std'], defs: { Blob: { type: 'Attachment' }, Summary: {} } },
     { id: 'tpl-std', path: '/sitecore/templates/Standard', defs: { '__Display name': {}, __Revision: {}, __Renderings: { shared: true }, '__Final Renderings': {} } },
     { id: 'tpl-news', path: '/sitecore/templates/News', base: ['tpl-base', 'tpl-std'], defs: { Title: {} } },
-    { id: 'sv-page', path: '/sitecore/templates/Page/__Standard Values', langs: { [ZH]: { version: 1, fields: { Title: '', Text: 'Default text' } } } },
   ];
   const zh = { version: 2, fields: { Title: '首页', Text: 'Default text', Brand: 'Acme', Blob: 'bytes', '__Display name': '首页', __Revision: 'r1', __Renderings: '<r/>', '__Final Renderings': '<f/>', Unknown: 'x' }, std: ['Text'] };
   const ITEMS: Fake[] = [
@@ -379,12 +446,14 @@ describe('readLanguage', () => {
     { id: 'news', path: `${R}/News`, template: 'tpl-news', langs: { [ZH]: { version: 1, fields: { Title: '新闻', Summary: '' } } } },
     { id: 'gone', path: `${R}/Gone`, template: 'tpl-page', langs: { en: { version: 1 } } },
   ];
-  const WITH_FLAG = { itemLanguageArg: true, itemVersionField: true, addVersion: null, updateInputs: [], itemFieldFields: ['name', 'value', 'containsStandardValue'] };
-  const read = async (api: LanguageApi, ids = ['home', 'about', 'news', 'gone', 'missing']) => {
-    const { client, calls } = fakeClient({ [GQL]: languageWorld({ 'ctx-uat': ITEMS }) });
+  const WITH_FLAG: LanguageApi = { itemLanguageArg: true, itemVersionField: true, addVersion: null, deleteVersion: null, updateInputs: [], itemFieldFields: ['name', 'value', 'containsStandardValue'] };
+  const read = async (api: LanguageApi, ids = ['home', 'about', 'news', 'gone', 'missing'], items = ITEMS) => {
+    const { client, calls } = fakeClient({ [GQL]: languageWorld({ 'ctx-uat': items }) });
     return { fields: await readLanguage(client, UAT, ids, ZH, api), calls };
   };
-  const flags = (fields: FieldInfo[] = []) => fields.map((f) => `${f.name}${f.shared ? ' shared' : ''}${f.blob ? ' blob' : ''}${f.standard ? ' standard' : ''}`);
+  // An item's fields with their marks, or why it has none.
+  const flags = (fields: FieldInfo[] | string = []) =>
+    typeof fields === 'string' ? [fields] : fields.map((f) => `${f.name}${f.shared ? ' shared' : ''}${f.blob ? ' blob' : ''}${f.standard ? ' standard' : ''}`);
 
   it('marks each field shared, blob or standard, from the template definitions and the API\'s standard-value flag', async () => {
     const { fields } = await read(WITH_FLAG);
@@ -406,18 +475,27 @@ describe('readLanguage', () => {
     expect(flags(fields.get('news'))).toEqual(['Title', 'Summary']);
   });
 
-  it('without the flag, compares with the template\'s standard values in the language', async () => {
-    const { fields, calls } = await read({ ...WITH_FLAG, itemFieldFields: ['name', 'value'] });
-    expect(flags(fields.get('home')).filter((f) => f.endsWith('standard'))).toEqual(['Text standard']);
-    expect(flags(fields.get('about'))).toEqual(['Title', 'Text']);
-    // News's template has no standard values item: nothing counts as standard.
+  it('without the flag, reads nothing: it could not tell an inherited value from one written in', async () => {
+    const { client, calls } = fakeClient({ [GQL]: languageWorld({ 'ctx-uat': ITEMS }) });
+    await expect(readLanguage(client, UAT, ['home'], ZH, { ...WITH_FLAG, itemFieldFields: ['name', 'value'] })).rejects.toThrow(
+      "UAT's authoring API can't tell which fields inherit their standard value.",
+    );
+    expect(calls).toEqual([]);
+  });
+
+  it("says why an item's fields can't be used when its template, or a base template, can't be read", async () => {
+    const without = (id: string) => ITEMS.filter((i) => i.id !== id);
+    expect(flags((await read(WITH_FLAG, ['home', 'news'], without('tpl-std'))).fields.get('news'))).toEqual([
+      "Couldn't read the field definitions of {tplstd----} on UAT.",
+    ]);
+    const { fields } = await read(WITH_FLAG, ['home', 'news'], without('tpl-page'));
+    expect(fields.get('home')).toBe("Couldn't read the field definitions of {tplpage----} on UAT.");
+    // Another template is still read.
     expect(flags(fields.get('news'))).toEqual(['Title', 'Summary']);
-    const sv = (calls as any[]).filter((c) => c.params.body.query.includes('item(where: { itemId: "{svpage----}", language: "zh-CN"'));
-    expect(sv).toHaveLength(1);
   });
 
   it('reads each template once, through its base templates, and every item in the language', async () => {
-    const { calls } = await read({ ...WITH_FLAG, itemFieldFields: ['name', 'value'] });
+    const { calls } = await read(WITH_FLAG);
     const queries = (calls as any[]).map((c) => c.params.body.query as string);
     const templates = queries.flatMap((q) => [...q.matchAll(/t\d+: item\(where: \{ itemId: "\{(\w+)-*\}"/g)].map((m) => m[1]));
     expect(templates.sort()).toEqual(['tplbase', 'tplnews', 'tplpage', 'tplstd']);
@@ -459,25 +537,34 @@ describe('runLanguageCopy', () => {
   const QA = { id: 'q', name: 'QA', contextId: 'ctx-qa' };
   const AGENT = 'xmc.agent.contentUpdateContent';
   const LABEL = 'Chinese (zh-CN)';
-  const TEMPLATES: Fake[] = [
+  // Each environment has its own copy of the templates; a test may change one side's.
+  const templates = (): Fake[] => [
     { id: 'tpl-page', path: '/sitecore/templates/Page', base: ['tpl-std'], defs: { Title: {}, Text: {}, Brand: { shared: true }, Blob: { type: 'Attachment' } } },
     { id: 'tpl-std', path: '/sitecore/templates/Standard', defs: { '__Display name': {}, __Revision: {}, __Renderings: { shared: true } } },
   ];
-  const page = (id: string, path: string, langs: Record<string, Version>): Fake => ({ id, path: `${R}${path}`, template: 'tpl-page', langs });
-  const en = (Title: string, version = 1): Version => ({ version, fields: { Title, Brand: 'Acme' } });
+  // A page, its shared fields holding one value for every language.
+  const page = (id: string, path: string, langs: Record<string, Version>, shared: Record<string, string> = { Brand: 'Acme' }): Fake => ({
+    id,
+    path: `${R}${path}`,
+    template: 'tpl-page',
+    langs,
+    shared,
+  });
+  const en = (Title: string, version = 1): Version => ({ version, fields: { Title } });
   const zh = (Title: string, version = 1): Version => ({ version, fields: { Title } });
-  const HOME_ZH: Version = { version: 2, fields: { Title: '首页', Text: 'Default', Brand: 'Acme', Blob: 'bytes', '__Display name': '首页', __Revision: 'r1', __Renderings: '<r/>' }, std: ['Text'] };
+  const HOME_ZH: Version = { version: 2, fields: { Title: '首页', Text: 'Default', Blob: 'bytes', '__Display name': '首页', __Revision: 'r1' }, std: ['Text'] };
   // Home gets a Chinese version on PROD, About an update; Footer is another item there, News has no Chinese on UAT and
   // Team isn't on PROD.
   const uat = (): Fake[] => [
-    ...TEMPLATES,
-    page('home', '/Home', { en: en('Home'), [ZH]: HOME_ZH }),
+    ...templates(),
+    page('home', '/Home', { en: en('Home'), [ZH]: HOME_ZH }, { Brand: 'Acme', __Renderings: '<r/>' }),
     page('about', '/Home/About', { en: en('About'), [ZH]: zh('关于') }),
     page('news', '/Home/News', { en: en('News') }),
     page('team', '/Home/About/Team', { [ZH]: zh('团队') }),
     page('footer', '/Footer', { [ZH]: zh('页脚') }),
   ];
   const prod = (): Fake[] => [
+    ...templates(),
     page('home', '/Home', { en: en('Home on PROD', 4) }),
     page('about', '/Home/About', { en: en('About on PROD'), [ZH]: zh('旧', 3) }),
     page('news', '/Home/News', { en: en('News'), [ZH]: zh('新闻') }),
@@ -491,7 +578,7 @@ describe('runLanguageCopy', () => {
   // Applies the copy's mutations to `world`, after `fail` (when it answers) and records each in `writes`.
   const writeReply = (world: World, writes: Write[], fail?: (w: Write) => FakeReply | undefined) => (p: any): FakeReply | null => {
     const q: string = p.body.query;
-    const op = q.match(/^mutation (LanguageWrite|LanguageAddVersion)/)?.[1];
+    const op = q.match(/^mutation (LanguageWrite|LanguageAddVersion|LanguageDeleteVersion)/)?.[1];
     if (!op) return null;
     const w: Write = {
       ctx: p.query.sitecoreContextId,
@@ -504,14 +591,25 @@ describe('runLanguageCopy', () => {
     writes.push(w);
     const failed = fail?.(w);
     if (failed) return failed;
-    const langs = (find(world[w.ctx], 'itemId', w.itemId)!.langs ??= {});
+    const it = find(world[w.ctx], 'itemId', w.itemId)!;
+    const langs = (it.langs ??= {});
     if (op === 'LanguageAddVersion') {
       langs[w.language] = { version: (langs[w.language]?.version ?? 0) + 1, fields: {} };
       return { data: { data: { addItemVersion: { __typename: 'AddItemVersionPayload' } } } };
     }
     const v = langs[w.language];
     if (!v || (w.version && w.version !== v.version)) return { data: { errors: [{ message: 'No such version.' }] } };
+    if (op === 'LanguageDeleteVersion') {
+      delete langs[w.language];
+      return { data: { data: { deleteItemVersion: { __typename: 'DeleteItemVersionPayload' } } } };
+    }
     for (const f of w.fields) {
+      // A field the item's template shares on this environment has one value for every language.
+      if (sharedBy(world[w.ctx], it.template, f.name)) {
+        if ('value' in f) (it.shared ??= {})[f.name] = f.value;
+        else delete it.shared?.[f.name];
+        continue;
+      }
       v.std = (v.std ?? []).filter((n) => n !== f.name);
       if ('value' in f) (v.fields ??= {})[f.name] = f.value;
       else {
@@ -520,6 +618,14 @@ describe('runLanguageCopy', () => {
       }
     }
     return { data: { data: { updateItem: { item: { itemId: w.itemId } } } } };
+  };
+  // The field diff's read (diff.ts): an item's fields in a language, its version's and then its shared ones.
+  const diffReply = (world: World) => (p: any): FakeReply | null => {
+    const m = (p.body.query as string).match(/^query FieldDiff[^]*path: ("[^"]*"), database: "master", language: ("[^"]*")/);
+    if (!m) return null;
+    const it = find(world[p.query.sitecoreContextId], 'path', JSON.parse(m[1]));
+    const fields = { ...it?.langs?.[JSON.parse(m[2])]?.fields, ...it?.shared };
+    return { data: { data: { item: it ? { fields: { nodes: Object.entries(fields).map(([name, value]) => ({ name, value })) } } : null } } };
   };
   const publishReply = (p: any): FakeReply | null => {
     const q: string = p.body.query;
@@ -532,7 +638,7 @@ describe('runLanguageCopy', () => {
     const world: World = { 'ctx-uat': uat(), 'ctx-prod': prod(), 'ctx-qa': prod() };
     const writes: Write[] = [];
     const agent: any[] = [];
-    const other = (p: any) => probeReply(o.schema ?? SCHEMA)(p) ?? writeReply(world, writes, o.fail)(p) ?? publishReply(p);
+    const other = (p: any) => probeReply(o.schema ?? SCHEMA)(p) ?? writeReply(world, writes, o.fail)(p) ?? diffReply(world)(p) ?? publishReply(p);
     const { client, calls } = fakeClient({
       [GQL]: languageWorld(world, { other }),
       [AGENT]: (p) => {
@@ -551,7 +657,8 @@ describe('runLanguageCopy', () => {
   }
   const copy = (s: ReturnType<typeof setup>, opts: Partial<Parameters<typeof runLanguageCopy>[1]> = {}, signal?: AbortSignal) =>
     runLanguageCopy(s.client, { source: UAT, targets: [{ env: PROD }], trees: TREES, language: ZH, languageLabel: LABEL, ...opts }, s.cb, signal);
-  const brief = (writes: Write[]) => writes.map((w) => `${w.ctx.slice(4)} ${w.op === 'LanguageAddVersion' ? 'add' : 'write'} ${normId(w.itemId)}${w.version ? ` v${w.version}` : ''}`).sort();
+  const OPS: Record<string, string> = { LanguageAddVersion: 'add', LanguageDeleteVersion: 'delete', LanguageWrite: 'write' };
+  const brief = (writes: Write[]) => writes.map((w) => `${w.ctx.slice(4)} ${OPS[w.op]} ${normId(w.itemId)}${w.version ? ` v${w.version}` : ''}`).sort();
   const HOME_WRITES: FieldWrite[] = [
     { name: 'Title', value: '首页' },
     { name: 'Text', reset: true },
@@ -600,7 +707,8 @@ describe('runLanguageCopy', () => {
     expect(named.length).toBeGreaterThan(5);
     expect(new Set(named)).toEqual(new Set([ZH]));
     expect(s.world['ctx-prod'].map((i) => i.langs?.en)).toEqual(prod().map((i) => i.langs?.en));
-    expect(s.world['ctx-prod'][0].langs![ZH]).toEqual({ version: 1, fields: { Title: '首页', '__Display name': '首页' }, std: ['Text'] });
+    expect(s.world['ctx-prod'].map((i) => i.shared)).toEqual(prod().map((i) => i.shared));
+    expect(find(s.world['ctx-prod'], 'itemId', 'home')!.langs![ZH]).toEqual({ version: 1, fields: { Title: '首页', '__Display name': '首页' }, std: ['Text'] });
   });
 
   it('adds a version through the Agent API when there is no add-version mutation, then resets the standard fields', async () => {
@@ -653,6 +761,125 @@ describe('runLanguageCopy', () => {
     ]);
   });
 
+  it("writes only what the target's own template has as a per-language field, so its other languages stay as they were", async () => {
+    const s = setup();
+    // On PROD, Title is shared by every language and Text isn't on the template at all.
+    find(s.world['ctx-prod'], 'itemId', 'tpl-page')!.defs = { Title: { shared: true }, Brand: { shared: true }, Blob: { type: 'Attachment' } };
+    const { ok, results } = await copy(s);
+    expect(ok).toBe(true);
+    expect(brief(s.writes)).toEqual(['prod add home', 'prod write home']);
+    expect(s.writes.find((w) => w.op === 'LanguageWrite')!.fields).toEqual([{ name: '__Display name', value: '首页' }]);
+    // About has nothing else in Chinese: skipped, with nothing added or written.
+    expect(results[0]).toMatchObject({ added: [`${R}/Home`], updated: [] });
+    expect(results[0].skipped).toContainEqual({ itemId: 'about', path: `${R}/Home/About`, action: 'skip', reason: 'nothingToWrite' });
+    expect(s.world['ctx-prod'].map((i) => [i.langs?.en, i.shared])).toEqual(prod().map((i) => [i.langs?.en, i.shared]));
+  });
+
+  it("skips an item it would write nothing to, without adding a version to it", async () => {
+    const s = setup();
+    find(s.world['ctx-prod'], 'itemId', 'tpl-page')!.defs = {};
+    find(s.world['ctx-prod'], 'itemId', 'tpl-std')!.defs = { '__Display name': { shared: true } };
+    const { ok, results } = await copy(s);
+    expect(ok).toBe(true);
+    expect(s.writes).toEqual([]);
+    expect(results[0]).toMatchObject({ added: [], updated: [], failed: [] });
+    expect(results[0].skipped.filter((r) => r.reason === 'nothingToWrite').map((r) => r.itemId)).toEqual(['home', 'about']);
+    expect(s.logs.at(-1)).toEqual([`Copied ${LABEL} to PROD: 0 added, 0 updated, 5 skipped.`, 'success']);
+  });
+
+  it("fails an item whose field definitions can't be read on either side, before adding or writing anything to it", async () => {
+    for (const [ctx, gone, name] of [
+      ['ctx-prod', 'tpl-page', '{tplpage----} on PROD'],
+      ['ctx-prod', 'tpl-std', '{tplstd----} on PROD'],
+      ['ctx-uat', 'tpl-std', '{tplstd----} on UAT'],
+    ]) {
+      const s = setup();
+      s.world[ctx] = s.world[ctx].filter((i) => i.id !== gone);
+      const { ok, results } = await copy(s);
+      expect(ok).toBe(false);
+      expect(s.writes).toEqual([]);
+      const error = `Couldn't read the field definitions of ${name}.`;
+      expect(results[0].failed).toEqual([
+        { itemId: 'home', path: `${R}/Home`, error },
+        { itemId: 'about', path: `${R}/Home/About`, error },
+      ]);
+      expect(results[0].added).toEqual([]);
+      expect(s.logs).toContainEqual([`Couldn't write ${LABEL} to ${R}/Home on PROD: ${error}`, 'error']);
+    }
+  });
+
+  it('stops before writing when the source has no standard-value flag', async () => {
+    const s = setup({ schema: { ...SCHEMA, itemField: ['name', 'value'] } });
+    expect(await copy(s)).toEqual({ ok: false, results: [] });
+    expect(s.writes).toEqual([]);
+    expect(s.logs.at(-1)).toEqual(["UAT's authoring API can't tell which fields inherit their standard value.", 'error']);
+  });
+
+  describe('a version added whose fields then fail to write', () => {
+    const refuse = (w: Write) => (w.op === 'LanguageWrite' && normId(w.itemId) === 'home' ? { data: { errors: [{ message: 'Field refused.' }] } } : undefined);
+
+    it('is deleted again; the item fails and is neither counted nor published', async () => {
+      const s = setup({ fail: refuse });
+      const { ok, results } = await copy(s, { publish: true });
+      expect(ok).toBe(false);
+      expect(brief(s.writes)).toEqual(['prod add home', 'prod delete home v1', 'prod write about v3', 'prod write home']);
+      expect(find(s.world['ctx-prod'], 'itemId', 'home')!.langs).toEqual(find(prod(), 'itemId', 'home')!.langs);
+      expect(results[0]).toMatchObject({ added: [], updated: [`${R}/Home/About`], failed: [{ itemId: 'home', path: `${R}/Home`, error: 'Field refused.' }] });
+      expect(s.logs).toContainEqual([`Deleted the ${LABEL} version just added to ${R}/Home, since its fields couldn't be written.`, 'warning']);
+      const publish = (s.calls as any[]).find((c) => c.params.body?.query?.includes('publishItem'));
+      expect(publish.params.body.query).toContain(`rootItemPaths: ${JSON.stringify([`${R}/Home/About`])}`);
+    });
+
+    it('without a delete-version mutation, is named in the log for deleting by hand', async () => {
+      const s = setup({ schema: { ...SCHEMA, del: undefined }, fail: refuse });
+      const { ok, results } = await copy(s);
+      expect(ok).toBe(false);
+      expect(brief(s.writes)).toEqual(['prod add home', 'prod write about v3', 'prod write home']);
+      expect(results[0]).toMatchObject({ added: [], failed: [{ itemId: 'home', error: 'Field refused.' }] });
+      expect(s.logs).toContainEqual([`An empty ${LABEL} version was left on ${R}/Home. Delete it in Content Editor before the next publish.`, 'error']);
+    });
+
+    it('is not deleted when the item now has another version in the language than the one added', async () => {
+      // Someone else added one meanwhile: the add makes version 2, which isn't for this copy to take back.
+      const s = setup({ fail: (w) => (w.op === 'LanguageAddVersion' && (find(s.world['ctx-prod'], 'itemId', 'home')!.langs![ZH] = { version: 1 }), refuse(w)) });
+      expect((await copy(s)).ok).toBe(false);
+      expect(s.writes.some((w) => w.op === 'LanguageDeleteVersion')).toBe(false);
+      expect(s.logs).toContainEqual([`An empty ${LABEL} version was left on ${R}/Home. Delete it in Content Editor before the next publish.`, 'error']);
+    });
+
+    it('cancelled while its fields wait to be retried, still writes them', async () => {
+      const controller = new AbortController();
+      let busy = 0;
+      const s = setup({
+        fail: (w) => {
+          if (w.op === 'LanguageAddVersion') controller.abort();
+          return w.op === 'LanguageWrite' && normId(w.itemId) === 'home' && busy++ === 0 ? { status: 503 } : undefined;
+        },
+      });
+      const { results } = await copy(s, { targets: [{ env: PROD, only: ['home'] }] }, controller.signal);
+      expect(brief(s.writes)).toEqual(['prod add home', 'prod write home', 'prod write home']);
+      expect(results[0].added).toEqual([`${R}/Home`]);
+    });
+  });
+
+  it('Show changes lists only the fields the copy writes there, a reset one marked', async () => {
+    const s = setup();
+    find(s.world['ctx-uat'], 'itemId', 'about')!.langs![ZH] = { version: 1, fields: { Title: '关于', Text: 'Default' }, std: ['Text'] };
+    const there = find(s.world['ctx-prod'], 'itemId', 'about')!;
+    there.langs![ZH] = { version: 3, fields: { Title: '旧', Text: 'Own' } };
+    // Shared: it differs, but the copy leaves it.
+    there.shared = { Brand: 'Acme PROD' };
+    const about = { itemId: 'about', path: `${R}/Home/About` };
+    expect(await languageDiff(s.client, UAT, PROD, about, ZH)).toEqual<FieldValue[]>([
+      { name: 'Title', source: '关于', target: '旧', changed: true },
+      { name: 'Text', source: 'Default', target: 'Own', changed: true, reset: true },
+    ]);
+    // A field PROD's own template shares isn't written either.
+    find(s.world['ctx-prod'], 'itemId', 'tpl-page')!.defs!.Text = { shared: true };
+    expect((await languageDiff(s.client, UAT, PROD, about, ZH)).map((f) => f.name)).toEqual(['Title']);
+    expect(s.writes).toEqual([]);
+  });
+
   it('with only, writes just those items', async () => {
     const s = setup();
     const { ok, results } = await copy(s, { targets: [{ env: PROD, only: ['{ABOUT}'] }] });
@@ -685,7 +912,7 @@ describe('runLanguageCopy', () => {
   it('cancelled midway, starts no more writes and says what was written', async () => {
     // Twenty items to update under a parent with no Chinese version; the first write cancels the run.
     const kids = () => Array.from({ length: 20 }, (_, i) => page(`i${i}`, `/Many/I${i}`, { [ZH]: zh(`${i}`) }));
-    const world: World = { 'ctx-uat': [...TEMPLATES, page('many', '/Many', {}), ...kids()], 'ctx-prod': [page('many', '/Many', {}), ...kids()] };
+    const world: World = { 'ctx-uat': [...templates(), page('many', '/Many', {}), ...kids()], 'ctx-prod': [...templates(), page('many', '/Many', {}), ...kids()] };
     const s = setup();
     const controller = new AbortController();
     const writer = writeReply(world, s.writes, () => (controller.abort(), undefined));

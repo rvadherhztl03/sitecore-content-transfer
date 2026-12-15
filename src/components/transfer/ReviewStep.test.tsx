@@ -1,12 +1,16 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { ProdConfirm, ReviewStep, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import { PublishChoice, ReviewStep, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
+import { languageDiff } from '@/lib/language';
 import type { ItemCheck } from '@/lib/preflight';
 import type { Env } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 import { fakeClient, fieldDiffReply } from '@/test/fakeClient';
+
+// A language copy's field diff reads through the whole engine, tested in language.test.ts; here it answers directly.
+vi.mock('@/lib/language', async (original) => ({ ...(await original<typeof import('@/lib/language')>()), languageDiff: vi.fn() }));
 
 const DEV: Env = { id: 'd', name: 'Acme · Development', contextId: 'cd', tenantName: 'acme-dev' };
 const QA: Env = { id: 'q', name: 'Acme · QA', contextId: 'cq', tenantName: 'acme-qa' };
@@ -42,20 +46,61 @@ describe('needsProdConfirm', () => {
   });
 });
 
-describe('ProdConfirm', () => {
-  it('announces the callout and labels the checkbox', () => {
-    const onChange = vi.fn();
-    render(<ProdConfirm target={PROD} checked={false} onChange={onChange} />);
-    expect(screen.getByRole('alert')).toHaveTextContent('Acme · Production looks like a production environment.');
-    const box = screen.getByRole('checkbox', { name: 'I understand this writes to Acme · Production' });
-    expect(box).not.toBeChecked();
-    fireEvent.click(box);
-    expect(onChange).toHaveBeenCalledWith(true);
+describe('needsTypedConfirm', () => {
+  it('is true for a production target, or any row that replaces everything below', () => {
+    expect(needsTypedConfirm(PROD, [HERO])).toBe(true);
+    expect(needsTypedConfirm(QA, [HERO])).toBe(false);
+    expect(needsTypedConfirm(QA, [HERO, HOME])).toBe(true);
+    expect(needsTypedConfirm(undefined, [HOME])).toBe(false);
   });
 
-  it('shows the checked state', () => {
-    render(<ProdConfirm target={PROD} checked onChange={() => {}} />);
-    expect(screen.getByRole('checkbox')).toBeChecked();
+  it('follows a configured role over the name', () => {
+    expect(needsTypedConfirm({ ...QA, role: 'prod' }, [HERO])).toBe(true);
+    expect(needsTypedConfirm({ ...PROD, role: 'test' }, [HERO])).toBe(false);
+  });
+
+  it("is true for a target whose settings couldn't be read, until they are", () => {
+    expect(needsTypedConfirm({ ...QA, settings: 'failed' }, [HERO])).toBe(true);
+    expect(needsTypedConfirm({ ...QA, settings: 'done' }, [HERO])).toBe(false);
+  });
+});
+
+describe('TypedConfirm', () => {
+  it("confirms only once the target's exact name is typed", () => {
+    const onChange = vi.fn();
+    render(<TypedConfirm target={PROD} trees={[HERO]} onChange={onChange} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('Acme · Production looks like a production environment.');
+    const box = screen.getByRole('textbox', { name: 'Type Acme · Production to confirm' });
+    fireEvent.change(box, { target: { value: 'acme · production' } });
+    expect(onChange).toHaveBeenLastCalledWith(false);
+    fireEvent.change(box, { target: { value: ' Acme · Production ' } });
+    expect(onChange).toHaveBeenLastCalledWith(true);
+  });
+
+  it('says why: a configured production role, and a row that deletes', () => {
+    render(<TypedConfirm target={{ ...QA, role: 'prod' }} trees={[HOME]} onChange={vi.fn()} />);
+    expect(screen.getByText('Acme · QA is marked as production.')).toBeInTheDocument();
+    expect(screen.getByText('"Replace it and everything below" deletes items on Acme · QA that the source doesn\'t have.')).toBeInTheDocument();
+  });
+});
+
+describe('TypedConfirm unread settings', () => {
+  it('says the target is treated as production', () => {
+    render(<TypedConfirm target={{ ...QA, settings: 'failed' }} trees={[HERO]} onChange={vi.fn()} />);
+    expect(screen.getByText("Acme · QA's settings couldn't be read, so it's treated as production.")).toBeInTheDocument();
+  });
+});
+
+describe('PublishChoice', () => {
+  const DICT: DataTree = { itemPath: '/sitecore/system/Dictionary/Acme', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' };
+  it("notes the items outside Edge's publishable roots, only while publishing is on", () => {
+    const { rerender } = render(<PublishChoice targets={[QA]} checked={false} onChange={vi.fn()} trees={[HOME, HERO, DICT]} />);
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
+    rerender(<PublishChoice targets={[QA]} checked onChange={vi.fn()} trees={[HOME, HERO, DICT]} />);
+    const note = screen.getByRole('note', { name: "1 item outside Experience Edge's publishable roots" });
+    expect(note).toHaveTextContent("won't reach Experience Edge unless the ExperienceEdge.PublishableRoots setting on Acme · QA includes them");
+    expect(within(note).getByText(DICT.itemPath)).toBeInTheDocument();
+    expect(within(note).queryByText(HOME.itemPath)).not.toBeInTheDocument();
   });
 });
 
@@ -126,16 +171,42 @@ describe('ReviewStep', () => {
     ).toBeInTheDocument();
   });
 
-  it('shows no production confirmation for a non-production target', () => {
-    setup();
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  it('asks a non-production target for its name only when a row replaces everything below', () => {
+    setup({ trees: [HERO] });
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
   });
 
-  it('asks to confirm a production target and reports the tick', () => {
-    const { onProdChecked } = setup({ targets: [PROD] });
+  it('asks for the target name when a row replaces everything below, and reports it typed', () => {
+    const { onProdChecked } = setup();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' }), { target: { value: 'Acme · QA' } });
+    expect(onProdChecked).toHaveBeenCalledWith(QA, true);
+  });
+
+  it('asks to confirm a production target and reports the name typed', () => {
+    const { onProdChecked } = setup({ targets: [PROD], trees: [HERO] });
     expect(screen.getByText('Acme · Production looks like a production environment.')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme · Production' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · Production to confirm' }), { target: { value: 'Acme · Production' } });
     expect(onProdChecked).toHaveBeenCalledWith(PROD, true);
+  });
+
+  it('asks no name for a one-language copy to a non-production target, which deletes nothing', () => {
+    setup({ language: { code: 'fr-FR', label: 'French (fr-FR)' } });
+    expect(screen.queryByRole('textbox', { name: /to confirm$/ })).not.toBeInTheDocument();
+  });
+
+  it('lists what changed on a target since the check, with Re-run checks', async () => {
+    const recheck = vi.fn(async () => {});
+    const done: Preflight = { status: 'done', checks: new Map(), recheck };
+    setup({
+      trees: [HERO],
+      preflights: { [QA.id]: done },
+      drift: { [QA.id]: [{ itemPath: HERO.itemPath, change: 'edited' }, { itemPath: HOME.itemPath, change: 'replaced' }] },
+    });
+    const note = screen.getByRole('note', { name: 'Changed on Acme · QA since you reviewed' });
+    expect(note).toHaveTextContent(`${HERO.itemPath} · edited`);
+    expect(note).toHaveTextContent(`${HOME.itemPath} · replaced by a different item`);
+    fireEvent.click(within(note).getByRole('button', { name: 'Re-run checks' }));
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
   });
 
   it('shows From only, with no warnings, confirmation or note, in export mode', () => {
@@ -239,9 +310,9 @@ describe('ReviewStep with several targets', () => {
   });
 
   it('asks to confirm each production target', () => {
-    const { onProdChecked } = setup({ targets: [QA, PROD2], prodChecked: [] });
-    expect(screen.getAllByRole('checkbox', { name: /^I understand this writes to/ })).toHaveLength(1);
-    fireEvent.click(screen.getByRole('checkbox', { name: 'I understand this writes to Acme · Production' }));
+    const { onProdChecked } = setup({ targets: [QA, PROD2], trees: [HERO], prodChecked: [] });
+    expect(screen.getAllByRole('textbox', { name: /^Type .* to confirm$/ })).toHaveLength(1);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · Production to confirm' }), { target: { value: 'Acme · Production' } });
     expect(onProdChecked).toHaveBeenCalledWith(PROD2, true);
   });
 
@@ -358,6 +429,12 @@ describe('ReviewStep in a language copy', () => {
     expect(within(list()).getAllByRole('listitem')).toHaveLength(20);
   });
 
+  it('notes a folder whose children were cut at 1,000', () => {
+    copy({ ...plan([]), targets: { [QA.id]: { status: 'done', rows: pages(1), truncated: true, wide: true } } });
+    expect(screen.getByRole('note', { name: 'A folder has more than 1,000 children; only the first 1,000 were read.' })).toBeInTheDocument();
+    expect(screen.queryByRole('note', { name: /first 5,000/ })).not.toBeInTheDocument();
+  });
+
   it('notes a plan cut at 5,000 items', () => {
     copy({ ...plan([]), targets: { [QA.id]: { status: 'done', rows: pages(1), truncated: true } } });
     expect(screen.getByRole('note', { name: 'Only the first 5,000 items are copied.' })).toHaveTextContent('Your list covers more than that on Acme · Development. Copy the rest in another run.');
@@ -374,16 +451,23 @@ describe('ReviewStep in a language copy', () => {
     expect(screen.getByRole('note')).toHaveTextContent("Couldn't plan the copy to Acme · QA: Timeout. Start stays off.");
   });
 
-  it('opens the field diff of an update in the language, on Show changes', async () => {
-    const { client, calls } = fakeClient({
-      'xmc.authoring.graphql': fieldDiffReply({ cd: { [HOME.itemPath]: { Title: '你好' } }, cq: { [HOME.itemPath]: { Title: '旧' } } }),
-    });
+  it('opens the field diff of an update in the language, on Show changes, with only what the copy writes', async () => {
+    vi.mocked(languageDiff).mockResolvedValue([
+      { name: 'Title', source: '你好', target: '旧', changed: true },
+      { name: 'Text', source: 'Default', target: 'Own', changed: true, reset: true },
+    ]);
+    const { client } = fakeClient({});
     copy(plan(ROWS), { client });
     // The items table has none of its own: the plan's update rows do.
     expect(screen.getAllByRole('button', { name: /^Show changes/ })).toHaveLength(1);
     fireEvent.click(screen.getByRole('button', { name: `Show changes to ${HOME.itemPath}` }));
-    expect(await screen.findByText('Acme · Development compared with Acme · QA: zh-CN, latest version. Revision and updated dates are left out.')).toBeInTheDocument();
-    expect(calls.map((c) => c.params.body.query)).toEqual([expect.stringContaining('language: "zh-CN"'), expect.stringContaining('language: "zh-CN"')]);
+    expect(await screen.findByText('Acme · Development compared with Acme · QA: zh-CN, latest version. Only the fields the copy writes are shown.')).toBeInTheDocument();
+    expect(languageDiff).toHaveBeenCalledWith(client, DEV, QA, { itemId: HOME.itemPath, path: HOME.itemPath }, 'zh-CN');
+    const fields = within(screen.getByRole('list', { name: 'Fields' }));
+    expect(fields.getAllByRole('listitem').map((li) => li.firstElementChild!.textContent)).toEqual([
+      'TitleChangedShow values',
+      'TextReset to standard valueShow values',
+    ]);
   });
 
   it('names what an environment can\'t do, or why it couldn\'t be checked, and says Start stays off', () => {

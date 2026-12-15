@@ -3,7 +3,7 @@ import { EnvBadge, EnvironmentCards } from '@/components/transfer/EnvironmentCar
 import { Segmented } from '@/components/transfer/Segmented';
 import { Stepper } from '@/components/transfer/Stepper';
 import type { Env } from '@/lib/sdk';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 const DEV: Env = { id: 'dev', name: 'Acme · Development', contextId: 'c1', tenantName: 'acme-dev' };
@@ -152,6 +152,70 @@ describe('EnvironmentCards', () => {
     expect(screen.getByText('Already the source')).toBeInTheDocument();
     expect(screen.queryByText('acme-dev')).not.toBeInTheDocument();
     expect(screen.getByText('acme-prod')).toBeInTheDocument();
+  });
+
+  it('disables an environment blocked as a target, only where the cards pick targets', () => {
+    const blocked = { ...DEV, blockAsTarget: true };
+    const { unmount } = render(<EnvironmentCards legend="To" name="to" envs={[blocked, PROD]} targets onChange={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: /Acme · Development/ })).toBeDisabled();
+    expect(screen.getByText("Blocked as a target in this environment's settings")).toBeInTheDocument();
+    unmount();
+    render(<EnvironmentCards legend="From" name="from" envs={[blocked, PROD]} onChange={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: /Acme · Development/ })).toBeEnabled();
+  });
+
+  it('marks an environment as production from its settings menu, after confirming the write', async () => {
+    const onSave = vi.fn(async () => {});
+    setup({ onSaveSettings: onSave });
+    fireEvent.click(screen.getByRole('button', { name: 'Settings for Acme · Development' }));
+    expect(screen.getAllByRole('button').map((b) => b.textContent).filter((t) => /^(Mark|Block|Allow)/.test(t ?? ''))).toEqual([
+      'Mark as production',
+      'Mark as test',
+      'Mark as dev',
+      'Block as a target',
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as production' }));
+    const ask = screen.getByRole('group', { name: 'Mark Acme · Development as production' });
+    expect(ask).toHaveTextContent('This writes to Acme · Development: the setting is saved as an item at /sitecore/system/Modules/Content Transfer/Settings in its master database.');
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save to Acme · Development' }));
+    // Only the role: anything else stored there stays as it is.
+    expect(onSave.mock.calls[0]).toEqual([DEV, { role: 'prod' }]);
+    await waitFor(() => expect(screen.queryByRole('group', { name: /^Mark/ })).not.toBeInTheDocument());
+  });
+
+  it('keeps the role when blocking, and says why a save failed', async () => {
+    const onSave = vi.fn(async () => {
+      throw new Error('HTTP 500');
+    });
+    setup({ onSaveSettings: onSave });
+    fireEvent.click(screen.getByRole('button', { name: 'Settings for Acme · Production' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Block as a target' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save to Acme · Production' }));
+    expect(onSave).toHaveBeenCalledWith(PROD, { role: 'prod', blockAsTarget: true });
+    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't save: HTTP 500");
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('only blocks an environment that has a role already, leaving its role alone', () => {
+    const onSave = vi.fn(async () => {});
+    render(<EnvironmentCards legend="To" name="to" envs={[{ ...PLAIN, role: 'test' }]} onChange={vi.fn()} onSaveSettings={onSave} />);
+    fireEvent.click(screen.getByRole('button', { name: `Settings for ${PLAIN.name}` }));
+    fireEvent.click(screen.getByRole('button', { name: 'Block as a target' }));
+    fireEvent.click(screen.getByRole('button', { name: `Save to ${PLAIN.name}` }));
+    expect(onSave.mock.calls[0]).toEqual([{ ...PLAIN, role: 'test' }, { blockAsTarget: true }]);
+  });
+
+  it("keeps the settings menu off until the environment's settings have been read", () => {
+    render(<EnvironmentCards legend="To" name="to" envs={[{ ...DEV, settings: 'loading' }, { ...PROD, settings: 'failed' }]} onChange={vi.fn()} onSaveSettings={vi.fn()} />);
+    expect(screen.getByRole('button', { name: 'Settings for Acme · Development' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Settings for Acme · Production' })).toBeDisabled();
+  });
+
+  it('has no settings menu without a way to save', () => {
+    setup();
+    expect(screen.queryByRole('button', { name: /^Settings for/ })).not.toBeInTheDocument();
   });
 
   it('renders a long name in full with a matching title', () => {

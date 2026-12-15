@@ -3,7 +3,7 @@ import { formatDuration } from '@/components/transfer/RunView';
 import type { TargetPlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import type { Run } from '@/components/transfer/useRun';
-import { LANGUAGE_LIMIT, type LanguageResult, type LanguageRow } from '@/lib/language';
+import { LANGUAGE_LIMIT, WIDE_NOTE, type LanguageResult, type LanguageRow } from '@/lib/language';
 import { SCOPES, labelOf, mergesFor, nameOf } from '@/lib/queue';
 import type { Env } from '@/lib/sdk';
 import type { DataTree, StepStatus } from '@/lib/transfer';
@@ -122,26 +122,29 @@ ${p.unapproved.map((u) => html`<tr><td class="path">${u.itemPath}</td><td>${u.st
 
 const PLANNED = { add: 'Add a version', update: 'Update its version' } as const;
 
-// What happened to a planned item on the target; nothing to say before a run ends.
-function outcomeOf(row: LanguageRow, r: LanguageResult) {
+// What happened to a planned item on the target; nothing to say before a run ends. `why` words a skip the run found.
+function outcomeOf(row: LanguageRow, r: LanguageResult, why: (reason?: string) => string) {
   const failed = r.failed.find((f) => f.itemId === row.itemId || f.path === row.path);
   if (failed) return html`<span class="fail">Failed: ${failed.error}</span>`;
   if (listed(r.added, row)) return html`<span class="done">Added</span>`;
   if (listed(r.updated, row)) return html`<span class="done">Updated</span>`;
-  return row.action === 'skip' ? 'Skipped' : 'Not written';
+  if (row.action === 'skip') return 'Skipped';
+  const skipped = r.skipped.find((s) => s.itemId === row.itemId);
+  return skipped ? `Skipped: ${why(skipped.reason)}` : 'Not written';
 }
 
 // One target of a language copy: what Review planned for each item and, after a run, what happened to it.
 function languageSection(label: string, source: Env, target: Env, plan: TargetPlan | undefined, result: LanguageResult | undefined) {
+  const why = (reason?: string) => skipReason(reason, label, source.name, target.name);
   const head = html`<h2>${label} on ${target.name}</h2>${result ? html`<p><strong>Outcome:</strong> ${copyCounts(result)}</p>` : ''}`;
   if (plan?.status === 'failed') return html`${head}<p class="error">Couldn't plan the copy: ${plan.error}</p>`;
   if (plan?.status !== 'done') return html`${head}<p class="muted">${plan ? 'Still planning.' : 'Not planned.'}</p>`;
   return html`${head}
-${plan.truncated ? html`<p class="warning">Only the first ${LANGUAGE_LIMIT.toLocaleString('en-US')} items were planned.</p>` : ''}
+${plan.wide ? html`<p class="warning">${WIDE_NOTE}</p>` : plan.truncated ? html`<p class="warning">Only the first ${LANGUAGE_LIMIT.toLocaleString('en-US')} items were planned.</p>` : ''}
 <table><thead><tr><th>Item</th><th>Plan</th>${result ? html`<th>Outcome</th>` : ''}</tr></thead><tbody>
 ${plan.rows.map(
   (r) =>
-    html`<tr><td class="path">${r.path}</td><td>${r.action === 'skip' ? `Skip: ${skipReason(r.reason, label, source.name, target.name)}` : PLANNED[r.action]}</td>${result ? html`<td>${outcomeOf(r, result)}</td>` : ''}</tr>\n`,
+    html`<tr><td class="path">${r.path}</td><td>${r.action === 'skip' ? `Skip: ${why(r.reason)}` : PLANNED[r.action]}</td>${result ? html`<td>${outcomeOf(r, result, why)}</td>` : ''}</tr>\n`,
 )}</tbody></table>`;
 }
 

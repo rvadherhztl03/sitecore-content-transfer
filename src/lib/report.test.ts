@@ -183,6 +183,16 @@ describe('buildReport', () => {
       expect(text(report({ language: { label: LANG, plans: { q: { status: 'failed', error: 'Timeout' } } } }))).toContain("Couldn't plan the copy: Timeout");
       expect(text(report({ language: { label: LANG, plans: { q: { status: 'checking' } } } }))).toContain('Chinese (zh-CN) on QA Still planning.');
       expect(text(report({ language: { label: LANG, plans: { q: { ...plan, truncated: true } } } }))).toContain('Only the first 5,000 items were planned.');
+      const wide = text(report({ language: { label: LANG, plans: { q: { ...plan, truncated: true, wide: true } } } }));
+      expect(wide).toContain('A folder has more than 1,000 children; only the first 1,000 were read.');
+      expect(wide).not.toContain('5,000');
+    });
+
+    it('says why the run skipped an item it planned to write', () => {
+      const result = { target: QA, added: [], updated: [`${HOME}/B`], skipped: [{ ...plan.rows[0], action: 'skip' as const, reason: 'nothingToWrite' as const }], failed: [] };
+      expect(text(report({ run: RUN, language: { label: LANG, plans: { q: plan }, results: [result] } }))).toContain(
+        `${HOME}/A Add a version Skipped: No Chinese (zh-CN) fields to write on QA`,
+      );
     });
   });
 

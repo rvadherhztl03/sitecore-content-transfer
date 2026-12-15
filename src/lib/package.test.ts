@@ -16,6 +16,16 @@ async function zipOf(files: Record<string, string | Uint8Array>, name: string) {
   return new File([await zip.generateAsync({ type: 'uint8array' })], name);
 }
 
+const SHA_AA = '961b6dd3ede3cb8ecbaacbd68de040cd78eb2ed5889130cceb4c49268ea4d506';
+const SHA_BBB = '3e744b9dc39389baf0c5a0660589b8402f3dbb49b89b3e75f2c9355852a3c677';
+
+// The built package with its package.raif (or chunk map) swapped for other text.
+async function rewritten(name: string, edit: (text: string) => string) {
+  const zip = await JSZip.loadAsync(await (await buildPackage(CHUNKS, ITEMS)).arrayBuffer());
+  zip.file(name, edit(await zip.file(name)!.async('text')));
+  return new File([await zip.generateAsync({ type: 'uint8array' })], 'p.zip');
+}
+
 const texts = (chunks: { data: Blob }[]) => Promise.all(chunks.map((c) => c.data.text()));
 
 describe('package', () => {
@@ -24,8 +34,8 @@ describe('package', () => {
     expect(JSON.parse(await zip.file('package-metadata.json')!.async('text'))).toEqual(LEGACY_META);
     expect(await zip.file('package.raif')!.async('text')).toBe('aabbb');
     expect(JSON.parse(await zip.file('package-chunks.json')!.async('text'))).toEqual([
-      { chunkSet: 0, index: 0, isMedia: false, offset: 0, length: 2 },
-      { chunkSet: 0, index: 1, isMedia: true, offset: 2, length: 3 },
+      { chunkSet: 0, index: 0, isMedia: false, offset: 0, length: 2, sha256: SHA_AA },
+      { chunkSet: 0, index: 1, isMedia: true, offset: 2, length: 3, sha256: SHA_BBB },
     ]);
   });
 
@@ -52,6 +62,21 @@ describe('package', () => {
     expect(map.map((e) => e.itemCount)).toEqual([4, 6, 0, 5, undefined]);
     const { parts } = await readPackage(new File([pkg], 'p.zip'));
     expect(parts.map((p) => p.itemCount)).toEqual([10, 0, undefined]);
+  });
+
+  it('readPackage rejects a chunk that doesn\'t match its checksum, naming it', async () => {
+    const file = await rewritten('package.raif', () => 'aaxbb');
+    await expect(readPackage(file)).rejects.toThrow(
+      "The package is damaged: chunk 2 doesn't match its checksum. Nothing was written.",
+    );
+  });
+
+  it('readPackage accepts a chunk map without checksums (older packages)', async () => {
+    const file = await rewritten('package-chunks.json', (text) =>
+      JSON.stringify(JSON.parse(text).map(({ sha256: _, ...e }: { sha256: string }) => e)),
+    );
+    const { parts } = await readPackage(file);
+    expect(await texts(parts[0].chunks)).toEqual(['aa', 'bbb']);
   });
 
   it('readPackage splits chunk sets into parts', async () => {

@@ -1,14 +1,18 @@
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { fieldDiff, type FieldValue } from '@/lib/diff';
+import { languageDiff } from '@/lib/language';
 import { Icon } from '@/lib/icon';
 import type { Env, SdkClient } from '@/lib/sdk';
 import { cn } from '@/lib/utils';
 import { mdiLoading } from '@mdi/js';
 import { useEffect, useId, useState } from 'react';
 
-/** `language`: compare the latest version in that language (a one-language copy), not the default language. */
-type Props = { client: SdkClient; source: Env; target: Env; itemPath: string; language?: string };
+/**
+ * `language`: compare the latest version in that language (a one-language copy), not the default language; with the
+ * item's `itemId` too, only the fields the copy writes (languageDiff).
+ */
+type Props = { client: SdkClient; source: Env; target: Env; itemPath: string; language?: string; itemId?: string };
 
 type State = { status: 'loading' } | { status: 'failed'; error: string } | { status: 'done'; fields: FieldValue[] };
 
@@ -60,7 +64,9 @@ function FieldRow({ field, source, target }: { field: FieldValue; source: Env; t
     <li className="flex min-w-0 flex-col gap-2 border-b px-3 py-2.5 last:border-b-0">
       <div className="flex min-w-0 flex-wrap items-center gap-2.5">
         <span className="min-w-0 flex-1 font-semibold break-words">{field.name}</span>
-        {field.changed && <span className="bg-warning-50 text-warning-600 shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold">Changed</span>}
+        {field.changed && (
+          <span className="bg-warning-50 text-warning-600 shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold">{field.reset ? 'Reset to standard value' : 'Changed'}</span>
+        )}
         <Button
           type="button"
           variant="outline"
@@ -94,20 +100,20 @@ function FieldRow({ field, source, target }: { field: FieldValue; source: Env; t
  * Which fields of an item differ between the environments, with each side's full value on request. Reads both
  * environments when mounted, so mount it only once it's opened.
  */
-export function FieldDiff({ client, source, target, itemPath, language }: Props) {
+export function FieldDiff({ client, source, target, itemPath, language, itemId }: Props) {
   const [state, setState] = useState<State>({ status: 'loading' });
   const [all, setAll] = useState(false);
 
   useEffect(() => {
     let live = true;
-    fieldDiff(client, source, target, itemPath, language).then(
+    (language && itemId ? languageDiff(client, source, target, { itemId, path: itemPath }, language) : fieldDiff(client, source, target, itemPath, language)).then(
       (fields) => live && setState({ status: 'done', fields }),
       (e) => live && setState({ status: 'failed', error: e instanceof Error ? e.message : String(e) }),
     );
     return () => {
       live = false;
     };
-  }, [client, source, target, itemPath, language]);
+  }, [client, source, target, itemPath, language, itemId]);
 
   const fields = state.status === 'done' ? state.fields : [];
   const changed = fields.filter((f) => f.changed);
@@ -129,7 +135,7 @@ export function FieldDiff({ client, source, target, itemPath, language }: Props)
       {state.status === 'done' && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-muted-foreground text-xs break-words">{`${source.name} compared with ${target.name}: ${language ?? 'default language'}, latest version. Revision and updated dates are left out.`}</p>
+            <p className="text-muted-foreground text-xs break-words">{`${source.name} compared with ${target.name}: ${language ?? 'default language'}, latest version. ${language && itemId ? 'Only the fields the copy writes are shown.' : 'Revision and updated dates are left out.'}`}</p>
             <Button type="button" variant="outline" size="sm" className={BTN} aria-pressed={all} onClick={() => setAll(!all)}>
               {`Show all fields (${fields.length})`}
             </Button>

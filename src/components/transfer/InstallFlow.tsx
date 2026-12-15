@@ -1,8 +1,9 @@
-import { EnvironmentCards } from '@/components/transfer/EnvironmentCards';
+import { EnvironmentCards, SettingsAlert } from '@/components/transfer/EnvironmentCards';
 import { ImportPanel, type LoadedPackage } from '@/components/transfer/ImportPanel';
 import { ActionBar, AppHeader, BTN, MAIN, PageHeading } from '@/components/transfer/Layout';
-import { ProdConfirm, needsProdConfirm } from '@/components/transfer/ReviewStep';
+import { TypedConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { RunView } from '@/components/transfer/RunView';
+import { useEnvSettings } from '@/components/transfer/useEnvSettings';
 import { useRun } from '@/components/transfer/useRun';
 import { Button } from '@/components/ui/button';
 import { withHistory, type RunRecord } from '@/lib/history';
@@ -15,21 +16,25 @@ import { useState } from 'react';
 type Props = { client: SdkClient; envs: Env[]; onHome(): void };
 
 /** Install a .zip or .raif package into a chosen environment: one screen, then the run. Owns the package, the target and the run. */
-export function InstallFlow({ client, envs, onHome }: Props) {
+export function InstallFlow({ client, envs: granted, onHome }: Props) {
+  // Each environment with its own settings (role, blocked as a target).
+  const { envs, failed, retry } = useEnvSettings(client, granted);
   const [pkg, setPkg] = useState<LoadedPackage | null>(null);
   // Bumped to give ImportPanel a fresh, empty state; it owns what its file card shows.
   const [fresh, setFresh] = useState(0);
   const [targetId, setTargetId] = useState<string>();
-  // The target id the production box was ticked for, cleared whenever the target changes.
+  // The target id whose name was typed to confirm, cleared whenever the target changes.
   const [prodFor, setProdFor] = useState<string | null>(null);
   // `run` is null until Install package is clicked.
   const runner = useRun();
   const { run, running } = runner;
 
-  // An id that is no longer in `envs` counts as unselected.
-  const target = envs.find((e) => e.id === targetId);
+  // An id that is no longer in `envs` counts as unselected, and so does one blocked as a target.
+  const target = envs.find((e) => e.id === targetId && !e.blockAsTarget);
   const prodChecked = !!target && prodFor === target.id;
-  const canStart = !!pkg && !!target && !(needsProdConfirm(target) && !prodChecked);
+  // The package's rows, as written: one that replaces everything below an item asks for the target's name too.
+  const rows = (pkg?.items ?? []).map((i): DataTree => ({ itemPath: i.path, scope: i.scope as Scope, mergeStrategy: i.mergeStrategy as MergeStrategy }));
+  const canStart = !!pkg && !!target && target.settings !== 'loading' && !(needsTypedConfirm(target, rows) && !prodChecked);
 
   const pickTarget = (id: string) => {
     setTargetId(id);
@@ -46,7 +51,7 @@ export function InstallFlow({ client, envs, onHome }: Props) {
       kind: 'install',
       targets: [tgt],
       importAt: [IMPORT_STEP.import],
-      items: items.map((i): DataTree => ({ itemPath: i.path, scope: i.scope as Scope, mergeStrategy: i.mergeStrategy as MergeStrategy })),
+      items: rows,
       itemCount,
     };
     void runner.start(
@@ -88,10 +93,12 @@ export function InstallFlow({ client, envs, onHome }: Props) {
           <div className="flex min-w-0 flex-[1_1_340px] flex-col gap-4">
             {/* The cards' fieldset has a flex-basis meant for a row; a plain wrapper keeps it from setting a height here. */}
             <div>
-              <EnvironmentCards legend="Install into" name="target" envs={envs} value={target?.id} onChange={pickTarget} />
+              <EnvironmentCards legend="Install into" name="target" envs={envs} value={target?.id} targets onChange={pickTarget} />
             </div>
-            {target && needsProdConfirm(target) && (
-              <ProdConfirm target={target} checked={prodChecked} onChange={(v) => setProdFor(v ? target.id : null)} />
+            <SettingsAlert failed={failed} onRetry={retry} />
+            {/* Not during a run: Try again or a new install asks for the name again. Keyed by target: each needs its own. */}
+            {!run && target && needsTypedConfirm(target, rows) && (
+              <TypedConfirm key={target.id} target={target} trees={rows} onChange={(v) => setProdFor(v ? target.id : null)} />
             )}
           </div>
         </div>

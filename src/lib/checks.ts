@@ -109,3 +109,18 @@ export async function scanWorkflow(client: SdkClient, source: Env, trees: DataTr
     return state?.final === false ? [{ itemPath: t.itemPath, state: state.displayName || 'a non-final state' }] : [];
   });
 }
+
+/**
+ * Experience Edge's default publishable roots. Since the SitecoreAI base image 1.12.21 hotfix, Edge publishes only items
+ * under these and the roots the environment's `ExperienceEdge.PublishableRoots` setting adds (which the app can't read).
+ */
+export const EDGE_ROOTS = ['/sitecore/content', '/sitecore/media library', '/sitecore/templates'];
+
+/** The queued items outside Edge's default publishable roots: publishing reaches Edge only if the setting adds their root. */
+export const outsideEdgeRoots = (trees: DataTree[]): string[] =>
+  trees
+    .map((t) => t.itemPath)
+    .filter((path) => {
+      const p = path.replace(/\/+$/, '').toLowerCase();
+      return !EDGE_ROOTS.some((r) => p === r || p.startsWith(`${r}/`));
+    });

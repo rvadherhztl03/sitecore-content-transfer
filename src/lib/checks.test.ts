@@ -1,7 +1,7 @@
 // @vitest-environment node
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { describe, expect, it } from 'vitest';
-import { addLanguages, scanLanguages, scanLocks, scanWorkflow, type MissingLanguage } from '@/lib/checks';
+import { addLanguages, outsideEdgeRoots, scanLanguages, scanLocks, scanWorkflow, type MissingLanguage } from '@/lib/checks';
 import type { DataTree } from '@/lib/transfer';
 import { fakeClient, type FakeReply } from '@/test/fakeClient';
 
@@ -181,5 +181,21 @@ describe('scanWorkflow', () => {
   it('fails with the first GraphQL error', async () => {
     const { client } = fakeClient({ [GQL]: () => ({ data: { errors: [{ message: 'Cannot query field "workflow"' }] } }) });
     await expect(scanWorkflow(client, DEV, [row(HOME)])).rejects.toThrow('Cannot query field "workflow"');
+  });
+});
+
+describe('outsideEdgeRoots', () => {
+  it("lists the items outside Edge's default publishable roots, ignoring case and a trailing slash", () => {
+    const paths = [
+      '/sitecore/content/Home',
+      '/Sitecore/Media Library/img',
+      '/sitecore/templates/Project/',
+      '/sitecore/content',
+      '/sitecore/system/Dictionary',
+      '/sitecore/layout/Renderings',
+      '/sitecore/contentx',
+    ];
+    const trees = paths.map((itemPath): DataTree => ({ itemPath, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' }));
+    expect(outsideEdgeRoots(trees)).toEqual(['/sitecore/system/Dictionary', '/sitecore/layout/Renderings', '/sitecore/contentx']);
   });
 });

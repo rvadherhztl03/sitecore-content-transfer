@@ -1,20 +1,39 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { ApplicationContext } from '@sitecore-marketplace-sdk/client';
 
-/** `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one. */
-export type Env = { id: string; name: string; contextId: string; tenantName?: string; liveContextId?: string };
+/**
+ * `liveContextId`: the Experience Edge (live) context, when the app was granted one; `contextId` is the preview one.
+ * `role` and `blockAsTarget`: the environment's own settings (src/lib/settings.ts), once read. `settings`: whether
+ * they're still being read, read, or couldn't be (left out where they aren't read at all).
+ */
+export type Env = {
+  id: string;
+  name: string;
+  contextId: string;
+  tenantName?: string;
+  liveContextId?: string;
+  role?: EnvKind;
+  blockAsTarget?: boolean;
+  settings?: 'loading' | 'done' | 'failed';
+};
+
+/** `timeoutMs`: this request's own timeout, instead of the client's default (the SDK then throws CoreError TIMEOUT). */
+export type CallOptions = { params?: unknown; timeoutMs?: number };
 
 export interface SdkClient {
-  query(key: string, options?: { params?: unknown }): Promise<any>;
-  mutate(key: string, options?: { params?: unknown }): Promise<any>;
+  query(key: string, options?: CallOptions): Promise<any>;
+  mutate(key: string, options?: CallOptions): Promise<any>;
 }
 
+/** `code`: the SDK's own error code (CoreError), such as 'TIMEOUT', when the request got no HTTP answer. */
 export class SdkError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  code?: string;
+  constructor(message: string, status?: number, code?: string) {
     super(message);
     this.name = 'SdkError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -52,27 +71,37 @@ const KINDS: [EnvKind, RegExp][] = [
   ['dev', /dev|local/i],
 ];
 
-/** Guesses the environment's role from its name and tenant name; prod beats test beats dev across both, `null` when neither says. */
+/**
+ * The environment's role: its configured `role`, else a guess from its name and tenant name (prod beats test beats dev
+ * across both), `null` when neither says.
+ */
 export function envKind(env: Env): EnvKind | null {
+  if (env.role) return env.role;
   const texts = [env.name, env.tenantName].filter((t): t is string => !!t);
   return KINDS.find(([, re]) => texts.some((t) => re.test(t)))?.[0] ?? null;
 }
 
-const LABELS: [string, RegExp][] = [
-  ['Prod', /prod|prd/i],
-  ['Live', /live/i],
-  ['Staging', /stag/i],
-  ['UAT', /uat/i],
-  ['QA', /qa/i],
-  ['Test', /test/i],
-  ['Dev', /dev/i],
-  ['Local', /local/i],
+const LABELS: [string, RegExp, EnvKind][] = [
+  ['Prod', /prod|prd/i, 'prod'],
+  ['Live', /live/i, 'prod'],
+  ['Staging', /stag/i, 'test'],
+  ['UAT', /uat/i, 'test'],
+  ['QA', /qa/i, 'test'],
+  ['Test', /test/i, 'test'],
+  ['Dev', /dev/i, 'dev'],
+  ['Local', /local/i, 'dev'],
 ];
+const ROLE_LABELS: Record<EnvKind, string> = { prod: 'Prod', test: 'Test', dev: 'Dev' };
 
-/** The environment's own type as a short badge label, from its name and tenant name; the first pattern matching either text wins, `null` when none does. */
+/**
+ * The environment's own type as a short badge label, from its name and tenant name; the first pattern matching either
+ * text wins, `null` when none does. A configured `role` that the name's label disagrees with wins: Prod, Test or Dev.
+ */
 export function envLabel(env: Env): string | null {
   const texts = [env.name, env.tenantName].filter((t): t is string => !!t);
-  return LABELS.find(([, re]) => texts.some((t) => re.test(t)))?.[0] ?? null;
+  const found = LABELS.find(([, re]) => texts.some((t) => re.test(t)));
+  if (env.role && found?.[2] !== env.role) return ROLE_LABELS[env.role];
+  return found?.[0] ?? null;
 }
 
 // Returns '' when there is nothing useful to say (undefined, empty string or `{}`).
@@ -87,16 +116,20 @@ export async function call<T = any>(
   kind: 'query' | 'mutate',
   key: string,
   params: { path?: Record<string, unknown>; query?: Record<string, unknown>; body?: unknown } = {},
+  timeoutMs?: number,
 ): Promise<{ data: T; response?: Response }> {
-  const options = { params: { ...params, query: { ...params.query, sitecoreContextId: env.contextId } } };
+  const options: CallOptions = { params: { ...params, query: { ...params.query, sitecoreContextId: env.contextId } } };
+  if (timeoutMs) options.timeoutMs = timeoutMs;
+  // The SDK's own error (no HTTP answer, such as CoreError TIMEOUT): no status, its code kept.
+  const failed = (e: any) => new SdkError(errorText(e) || 'SDK call failed', undefined, typeof e?.code === 'string' ? e.code : undefined);
   let res: any;
   try {
     res = await client[kind](key, options);
   } catch (e) {
-    throw new SdkError(errorText(e) || 'SDK call failed');
+    throw failed(e);
   }
   // query() catches thrown errors into `error` and wraps the hey-api result in `data`.
-  if (kind === 'query' && res?.error !== undefined) throw new SdkError(errorText(res.error) || 'SDK call failed');
+  if (kind === 'query' && res?.error !== undefined) throw failed(res.error);
   const { data, error, response } = (kind === 'query' ? res?.data : res) ?? {};
   if ((response && !response.ok) || error !== undefined) {
     const status: number | undefined = response?.status;
@@ -118,10 +151,9 @@ export async function graphql(
   query: string,
   variables: Record<string, unknown>,
   key: 'xmc.authoring.graphql' | 'xmc.live.graphql' = 'xmc.authoring.graphql',
+  timeoutMs?: number,
 ): Promise<any> {
-  const { data } = await call(client, env, 'mutate', key, {
-    body: { query, variables },
-  });
+  const { data } = await call(client, env, 'mutate', key, { body: { query, variables } }, timeoutMs);
   if (data?.errors?.length) throw new SdkError(data.errors[0].message);
   return data?.data;
 }

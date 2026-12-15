@@ -102,7 +102,7 @@ describe('PreflightNotes', () => {
   });
 
   it('in a language copy, says a different item on the target is skipped', () => {
-    render(<PreflightNotes preflight={done(ok(HOME, { onTarget: 'other' }))} source={DEV} target={QA} languageCopy />);
+    render(<PreflightNotes preflight={done(ok(HOME, { onTarget: 'other' }))} source={DEV} target={QA} languageCopy="Chinese (zh-CN)" />);
     expect(screen.getByRole('note', { name: 'A different item already exists on Acme · QA' })).toHaveTextContent('The copy skips them: it only writes to the same item.');
   });
 
@@ -414,10 +414,19 @@ describe('PreflightNotes languages', () => {
     const { client } = create();
     const { rerender } = render(<PreflightNotes preflight={withExtra({ languages: [FR] })} source={DEV} target={QA} client={client} writeConfirmed={false} />);
     expect(screen.getByRole('button', { name: 'Add it to Acme · QA' })).toBeDisabled();
-    expect(screen.getByRole('note', { name: "Language Acme · QA doesn't have" })).toHaveTextContent('To add it, first tick "I understand this writes to Acme · QA" below.');
+    expect(screen.getByRole('note', { name: "Language Acme · QA doesn't have" })).toHaveTextContent('To add it, first confirm the write to Acme · QA below.');
     rerender(<PreflightNotes preflight={withExtra({ languages: [FR] })} source={DEV} target={QA} client={client} writeConfirmed />);
     expect(screen.getByRole('button', { name: 'Add it to Acme · QA' })).toBeEnabled();
     expect(screen.queryByText(/first tick/)).not.toBeInTheDocument();
+  });
+
+  it("in a language copy, says Start stays off when it couldn't check that the target has the language", () => {
+    const { rerender } = render(<PreflightNotes preflight={{ status: 'failed', error: 'HTTP 500' }} source={DEV} target={QA} languageCopy="Chinese (zh-CN)" />);
+    const note = () => screen.getByRole('note', { name: "Couldn't check that Acme · QA has Chinese (zh-CN)." });
+    expect(note()).toHaveTextContent('HTTP 500. Start stays off until it can.');
+    rerender(<PreflightNotes preflight={withExtra({ languagesError: 'Acme · QA listed no languages.' })} source={DEV} target={QA} languageCopy="Chinese (zh-CN)" />);
+    expect(note()).toHaveTextContent('Acme · QA listed no languages. Start stays off until it can.');
+    expect(screen.queryByText(/You can still start/)).not.toBeInTheDocument();
   });
 
   it('says when the languages could not be compared', () => {

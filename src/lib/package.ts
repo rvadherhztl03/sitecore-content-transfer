@@ -5,7 +5,8 @@ export type PackageItem = { path: string; id: string; scope: string; mergeStrate
 export type ChunkData = { chunkSet: number; index: number; isMedia: boolean; data: Blob; itemCount?: number };
 // `itemCount`: the items in the part, when every chunk of it has a count (older packages and bare .raif have none).
 export type PackagePart = { chunks: { data: Blob; isMedia: boolean }[]; itemCount?: number };
-type ChunkEntry = { chunkSet: number; index: number; isMedia: boolean; offset: number; length: number; itemCount?: number };
+// `sha256`: hex digest of the chunk, checked on read (older packages have none).
+type ChunkEntry = { chunkSet: number; index: number; isMedia: boolean; offset: number; length: number; itemCount?: number; sha256?: string };
 type LegacyItem = { ItemPath: string; ItemId: string; Scope: string; MergeStrategy: string };
 
 // Packages without a chunk map (old zips, bare .raif) are uploaded in slices of this size.
@@ -14,11 +15,11 @@ export const LEGACY_SLICE = 1024 * 1024;
 export async function buildPackage(chunks: ChunkData[], items: PackageItem[]): Promise<Blob> {
   const sorted = [...chunks].sort((a, b) => a.chunkSet - b.chunkSet || a.index - b.index);
   let offset = 0;
-  const map: ChunkEntry[] = sorted.map(({ chunkSet, index, isMedia, data, itemCount }) => {
-    const entry = { chunkSet, index, isMedia, offset, length: data.size, itemCount };
+  const map: ChunkEntry[] = [];
+  for (const { chunkSet, index, isMedia, data, itemCount } of sorted) {
+    map.push({ chunkSet, index, isMedia, offset, length: data.size, itemCount, sha256: await sha256(data) });
     offset += data.size;
-    return entry;
-  });
+  }
   const meta: LegacyItem[] = items.map((i) => ({ ItemPath: i.path, ItemId: i.id, Scope: i.scope, MergeStrategy: i.mergeStrategy }));
 
   const zip = new JSZip();
@@ -29,6 +30,9 @@ export async function buildPackage(chunks: ChunkData[], items: PackageItem[]): P
   const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
   return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/zip' });
 }
+
+const sha256 = async (data: Blob) =>
+  Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await data.arrayBuffer())), (b) => b.toString(16).padStart(2, '0')).join('');
 
 const slices = (raif: Blob) =>
   Array.from({ length: Math.ceil(raif.size / LEGACY_SLICE) }, (_, i) => ({
@@ -61,10 +65,16 @@ async function unpack(file: Blob & { name: string }): Promise<{ items: PackageIt
   const mapEntry = zip.file('package-chunks.json');
   if (!mapEntry) return { items, parts: [{ chunks: slices(raif) }] };
   const parts = new Map<number, PackagePart>();
-  for (const e of JSON.parse(await mapEntry.async('text')) as ChunkEntry[]) {
+  const entries = JSON.parse(await mapEntry.async('text')) as ChunkEntry[];
+  for (const [n, e] of entries.entries()) {
+    const data = raif.slice(e.offset, e.offset + e.length);
+    // Checked before anything is returned, so a damaged package never reaches an upload.
+    if (e.sha256 && (await sha256(data)) !== e.sha256) {
+      throw new Error(`The package is damaged: chunk ${n + 1} doesn't match its checksum. Nothing was written.`);
+    }
     if (!parts.has(e.chunkSet)) parts.set(e.chunkSet, { chunks: [], itemCount: 0 });
     const part = parts.get(e.chunkSet)!;
-    part.chunks.push({ data: raif.slice(e.offset, e.offset + e.length), isMedia: e.isMedia });
+    part.chunks.push({ data, isMedia: e.isMedia });
     part.itemCount = part.itemCount !== undefined && typeof e.itemCount === 'number' ? part.itemCount + e.itemCount : undefined;
   }
   return { items, parts: [...parts.values()] };

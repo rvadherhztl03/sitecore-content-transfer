@@ -27,6 +27,8 @@ export type CompareItem = {
 export const COMPARE_LIMIT = 2000;
 // Parents per children query.
 const BATCH = 100;
+/** The most children one parent gives in a level read. */
+export const CHILDREN_LIMIT = 1000;
 
 export type Node = { itemId: string; name: string; path: string; r?: { value?: string } | null; u?: { value?: string } | null };
 
@@ -44,7 +46,7 @@ export async function childrenOf(client: SdkClient, env: Env, parents: string[],
   const batches = Array.from({ length: Math.ceil(parents.length / BATCH) }, (_, i) => parents.slice(i * BATCH, (i + 1) * BATCH));
   const out: Node[][][] = [];
   await inParallel(batches, async (batch, i) => {
-    const q = `query CompareLevel {\n${batch.map((p, j) => item(`c${j}`, p, `children(first: 1000) { nodes { ${ITEM} } }`)).join('\n')}\n}`;
+    const q = `query CompareLevel {\n${batch.map((p, j) => item(`c${j}`, p, `children(first: ${CHILDREN_LIMIT}) { nodes { ${ITEM} } }`)).join('\n')}\n}`;
     const data = (await graphql(client, env, q, {})) ?? {};
     out[i] = batch.map((_, j) => data[`c${j}`]?.children?.nodes ?? []);
   }, signal);
