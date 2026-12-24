@@ -357,7 +357,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
           }
           onAddRelated={
             preflight?.status === 'done' && preflight.related
-              ? () => setExtra(addRelated(dataTrees, preflight.related!).filter((t) => t.itemPath !== held.path))
+              ? (which) => setExtra(addRelated(dataTrees, preflight.related!, which).filter((t) => t.itemPath !== held.path))
               : undefined
           }
         />

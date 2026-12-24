@@ -305,7 +305,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
             writeConfirmed={!needsProdConfirm(t) || prodChecked.includes(t.id)}
             onAddParents={fix(t, addMissingParents)}
             onRemoveNotFound={fix(t, removeNotFound)}
-            onAddRelated={related && onTreesChange ? () => onTreesChange(addRelated(trees, related)) : undefined}
+            onAddRelated={related && onTreesChange ? (which) => onTreesChange(addRelated(trees, related, which)) : undefined}
           />
         );
       })}
