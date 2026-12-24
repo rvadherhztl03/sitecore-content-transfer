@@ -1,4 +1,5 @@
 import { copyCounts, listOf } from '@/components/transfer/copy';
+import { download, logName } from '@/components/transfer/download';
 import { ActionBar } from '@/components/transfer/Layout';
 import { TypedConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { Button } from '@/components/ui/button';
@@ -233,11 +234,12 @@ export function RunView({
   const [copy, setCopy] = useState<keyof typeof COPY_TEXT>('idle');
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
+  const logText = () => logs.map((l) => `${l.time} ${l.text}`).join('\n');
   const copyLog = async () => {
     let next: 'copied' | 'failed' = 'copied';
     try {
       // Throws a TypeError when there is no clipboard (common in the XM Cloud iframe), so it lands in the catch.
-      await navigator.clipboard.writeText(logs.map((l) => `${l.time} ${l.text}`).join('\n'));
+      await navigator.clipboard.writeText(logText());
     } catch {
       next = 'failed';
     }
@@ -258,8 +260,9 @@ export function RunView({
   // Compact lives inside the panel's own <main>.
   const Body: ElementType = compact ? 'div' : 'main';
 
-  const copyButton = (
-    <>
+  // Download log works where the clipboard doesn't (often inside the XM Cloud iframe).
+  const logButtons = (
+    <span className="flex flex-wrap gap-2">
       <Button
         type="button"
         variant="outline"
@@ -270,10 +273,20 @@ export function RunView({
       >
         {COPY_TEXT[copy]}
       </Button>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-9 rounded-[10px] px-3 text-[13px] pointer-coarse:h-11"
+        disabled={logs.length === 0}
+        onClick={() => download(new Blob([logText()], { type: 'text/plain' }), logName(kind, targets?.[0]?.name ?? source?.name ?? 'run'))}
+      >
+        Download log
+      </Button>
       <span role="status" className="sr-only">
         {copy === 'idle' ? '' : COPY_TEXT[copy]}
       </span>
-    </>
+    </span>
   );
   const homeButton = (
     <Button type="button" variant="outline" className={BTN} onClick={onHome}>
@@ -314,7 +327,7 @@ export function RunView({
     <div className={cn(CARD, 'flex min-w-0 flex-col overflow-hidden', !compact && 'flex-[1.3_1_420px]')}>
       <div className="flex items-center justify-between gap-3 border-b px-4 py-3.5">
         <h2 className="text-base font-semibold">Activity</h2>
-        {copyButton}
+        {logButtons}
       </div>
       <div
         ref={logRef}
@@ -476,7 +489,7 @@ export function RunView({
             <div className="flex flex-col gap-0.5 font-mono">
               <Lines logs={logs} />
             </div>
-            <div className="flex justify-end">{copyButton}</div>
+            <div className="flex justify-end">{logButtons}</div>
           </div>
         </details>
       </Body>

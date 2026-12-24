@@ -415,6 +415,31 @@ describe('RunView Copy log', () => {
   it('is also available in the collapsed log of a finished run', () => {
     done('transfer');
     expect(screen.getByRole('button', { name: 'Copy log' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download log' })).toBeInTheDocument();
+  });
+});
+
+describe('RunView Download log', () => {
+  it('saves the "<time> <text>" lines as a .txt named for the kind, target and time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 24, 9, 5));
+    let blob!: Blob;
+    Object.assign(URL, { createObjectURL: vi.fn((b: Blob) => ((blob = b), 'blob:log')), revokeObjectURL: vi.fn() });
+    const names: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      names.push(this.download);
+    });
+    setup();
+    fireEvent.click(screen.getByRole('button', { name: 'Download log' }));
+    expect(names).toEqual(['transfer-log-Acme · QA-2026-12-24-0905.txt']);
+    expect(blob.type).toBe('text/plain');
+    expect(await blob.text()).toBe(LOGS.map((l) => `${l.time} ${l.text}`).join('\n'));
+    click.mockRestore();
+  });
+
+  it('is disabled without logs', () => {
+    setup({ logs: [] });
+    expect(screen.getByRole('button', { name: 'Download log' })).toBeDisabled();
   });
 });
 
