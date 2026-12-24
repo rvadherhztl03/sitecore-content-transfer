@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { SdkError, call, envKind, envLabel, fetchChildren, fetchItemId, graphql, toEnvs } from '@/lib/sdk';
+import { SdkError, call, envKind, envLabel, fetchChildren, fetchItemId, fetchSiteRoots, graphql, toEnvs } from '@/lib/sdk';
 import { fakeClient } from '@/test/fakeClient';
 
 // Partial application contexts: only the fields toEnvs reads.
@@ -230,7 +230,7 @@ describe('fetchChildren', () => {
             item: {
               children: {
                 nodes: [
-                  { itemId: 'a', name: 'content', path: '/sitecore/content', children: { nodes: [{ itemId: 'x' }] } },
+                  { itemId: 'a', name: 'content', displayName: 'Content', path: '/sitecore/content', children: { nodes: [{ itemId: 'x' }] } },
                   { itemId: 'b', name: 'leaf', path: '/sitecore/leaf', children: { nodes: [] } },
                 ],
               },
@@ -239,9 +239,23 @@ describe('fetchChildren', () => {
         },
       }),
     });
-    expect(await fetchChildren(client, DEV, '/sitecore')).toEqual([
-      { id: 'a', name: 'content', path: '/sitecore/content', hasChildren: true },
-      { id: 'b', name: 'leaf', path: '/sitecore/leaf', hasChildren: false },
+    expect(await fetchChildren(client, DEV, '/sitecore')).toEqual({
+      nodes: [
+        { id: 'a', name: 'content', displayName: 'Content', path: '/sitecore/content', hasChildren: true },
+        { id: 'b', name: 'leaf', displayName: 'leaf', path: '/sitecore/leaf', hasChildren: false },
+      ],
+      next: null,
+    });
+  });
+
+  it('pages with the cursor and stops on one that does not move', async () => {
+    const page = (endCursor: string) => ({ data: { data: { item: { children: { nodes: [], pageInfo: { hasNextPage: true, endCursor } } } } } });
+    const { client, calls } = fakeClient({ [GQL]: () => page('c1') });
+    expect((await fetchChildren(client, DEV, '/x')).next).toBe('c1');
+    expect((await fetchChildren(client, DEV, '/x', 'c1')).next).toBeNull();
+    expect(calls.map((c) => c.params.body.variables)).toEqual([
+      { path: '/x', first: 1000, after: null },
+      { path: '/x', first: 1000, after: 'c1' },
     ]);
   });
 
@@ -253,12 +267,33 @@ describe('fetchChildren', () => {
 
   it('returns [] for a missing item', async () => {
     const { client } = fakeClient({ [GQL]: () => ({ data: { data: { item: null } } }) });
-    expect(await fetchChildren(client, DEV, '/nope')).toEqual([]);
+    expect(await fetchChildren(client, DEV, '/nope')).toEqual({ nodes: [], next: null });
   });
 
   it('throws the first GraphQL error', async () => {
     const { client } = fakeClient({ [GQL]: () => ({ data: { errors: [{ message: 'bad' }] } }) });
     await expect(fetchChildren(client, DEV, '/x')).rejects.toThrow('bad');
+  });
+});
+
+describe('fetchSiteRoots', () => {
+  it('builds each site root from its collection, naming the collection only for clashing labels', async () => {
+    const { client } = fakeClient({
+      'xmc.sites.listSites': () => ({
+        data: [
+          { name: 'skate', displayName: 'Skate Park', collectionId: 'c1' },
+          { name: 'home', collectionId: 'c1' },
+          { name: 'home', collectionId: 'c2' },
+          { name: 'orphan', collectionId: 'gone' },
+        ],
+      }),
+      'xmc.sites.listCollections': () => ({ data: [{ id: 'c1', name: 'brand-a', displayName: 'Brand A' }, { id: 'c2', name: 'brand-b' }] }),
+    });
+    expect(await fetchSiteRoots(client, DEV)).toEqual([
+      { label: 'Skate Park', path: '/sitecore/content/brand-a/skate' },
+      { label: 'home (Brand A)', path: '/sitecore/content/brand-a/home' },
+      { label: 'home (brand-b)', path: '/sitecore/content/brand-b/home' },
+    ]);
   });
 });
 
