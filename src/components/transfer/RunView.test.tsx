@@ -1,4 +1,4 @@
-import { RunView, failureText, formatDuration, type LogLine, type RunKind } from '@/components/transfer/RunView';
+import { RunView, failureText, formatDuration, formatTimeLeft, timeLeft, type LogLine, type RunKind } from '@/components/transfer/RunView';
 import type { Env } from '@/lib/sdk';
 import type { StepStatus } from '@/lib/transfer';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -278,6 +278,63 @@ describe('RunView complete', () => {
     expect(details).not.toHaveAttribute('open');
     expect(within(details!).getByText('Activity log').tagName).toBe('SUMMARY');
     expect(details).toContainElement(screen.getByText('Copying chunk 7 / 12'));
+  });
+});
+
+describe('formatTimeLeft', () => {
+  it.each([
+    [null, ''],
+    [NaN, ''],
+    [Infinity, ''],
+    [-1, ''],
+    [0, 'less than a minute left'],
+    [59_000, 'less than a minute left'],
+    [60_000, 'about 1 min left'],
+    [125_000, 'about 3 min left'],
+    [59 * 60_000, 'about 59 min left'],
+    [60 * 60_000, 'about 1 h left'],
+    [150 * 60_000, 'about 3 h left'],
+  ])('%s → "%s"', (ms, text) => expect(formatTimeLeft(ms)).toBe(text));
+});
+
+describe('timeLeft', () => {
+  const line = (text: string, at?: number): LogLine => ({ time: '', text, type: 'info', at });
+
+  it('projects the rest of the phase from the rate its chunks started at', () => {
+    // 4 more chunks in 10 s; chunks 5..12 (8) left → 20 s.
+    expect(timeLeft([line('Copying chunk 1 / 12', 0), line('Waiting', 4000), line('Copying chunk 5 / 12', 10_000)])).toBe(20_000);
+  });
+
+  it('is null without enough signal: one chunk, under 5 s, or no times', () => {
+    expect(timeLeft([])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12', 0)])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12', 0), line('Copying chunk 8 / 12', 4999)])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12'), line('Copying chunk 8 / 12')])).toBeNull();
+  });
+
+  it('times only the current phase: another verb, total or target before it is left out', () => {
+    const logs = [
+      line('Backup chunk 1 / 3', 0),
+      line('Backup chunk 3 / 3', 60_000),
+      line('Copying chunk 1 / 4', 100_000),
+      line('Copying chunk 4 / 4', 160_000),
+      // The next target restarts at 1.
+      line('Copying chunk 1 / 4', 200_000),
+      line('Copying chunk 2 / 4', 210_000),
+    ];
+    expect(timeLeft(logs)).toBe(30_000);
+    expect(timeLeft(logs.slice(0, 3))).toBeNull();
+  });
+
+  it('shows the estimate next to the chunk count, outside the live region', () => {
+    const { container } = setup({ logs: [line('Copying chunk 1 / 12', 0), line('Copying chunk 5 / 12', 10_000)] });
+    expect(container.querySelector('[aria-live="polite"]')).toHaveTextContent(/^Copying chunk 5 of 12$/);
+    expect(screen.getByText('· less than a minute left')).toBeInTheDocument();
+  });
+
+  it('shows no estimate without enough signal', () => {
+    setup();
+    expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
   });
 });
 

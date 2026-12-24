@@ -79,7 +79,7 @@ export function useRun() {
       if (id === latest.current) setRun((r) => r && { ...r, ...patch(r) });
     };
     const cb: RunCallbacks = {
-      onLog: (text, type) => update((r) => ({ logs: [...r.logs, { text, type, time: new Date().toLocaleTimeString() }] })),
+      onLog: (text, type) => update((r) => ({ logs: [...r.logs, { text, type, time: new Date().toLocaleTimeString(), at: Date.now() }] })),
       onProgress: (progress) => update(() => ({ progress })),
       onStepChange: (i, status) => {
         const now = Date.now();

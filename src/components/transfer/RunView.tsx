@@ -13,7 +13,8 @@ import { cn } from '@/lib/utils';
 import { mdiAlertCircle, mdiCheck, mdiChevronDown } from '@mdi/js';
 import { useEffect, useId, useRef, useState, type ElementType } from 'react';
 
-export type LogLine = { text: string; type: LogType; time: string };
+/** `at`: when it was logged (ms since epoch), for the time-left estimate. */
+export type LogLine = { text: string; type: LogType; time: string; at?: number };
 export type RunKind = 'transfer' | 'export' | 'install' | 'restore' | 'language';
 /**
  * What the package holds; leave out `itemCount` when it isn't known (a bare .raif has no item list). `processed` and
@@ -160,6 +161,38 @@ const STEP_TONE: Record<StepStatus, string> = {
 const COPY_TEXT = { idle: 'Copy log', copied: 'Copied', failed: 'Copy failed' };
 // The engine logs "<Verb> chunk N / M"; the latest such line is the live counter.
 const CHUNK = /(\w+) chunk (\d+) \/ (\d+)/i;
+
+/**
+ * About how long the current "<Verb> chunk N / M" phase has left (ms), from the rate its chunk lines came in so far.
+ * Null until a chunk after the first has started at least 5 s after it, or without `at` times.
+ * ponytail: counts chunk starts, not completions; fine at steady state with chunks running 8 at a time.
+ */
+export function timeLeft(logs: LogLine[]): number | null {
+  let last: { m: RegExpExecArray; at?: number } | undefined;
+  let first: typeof last;
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const m = CHUNK.exec(logs[i].text);
+    if (!m) continue;
+    // Back to the phase's first line: same verb and total, counting down (a later target restarts at 1).
+    if (last && (m[1] !== last.m[1] || m[3] !== last.m[3] || +m[2] >= +first!.m[2])) break;
+    first = { m, at: logs[i].at };
+    last ??= first;
+  }
+  if (!last || !first || last.at === undefined || first.at === undefined) return null;
+  const started = +last.m[2] - +first.m[2];
+  const elapsed = last.at - first.at;
+  if (started < 1 || elapsed < 5000) return null;
+  return Math.max(0, ((+last.m[3] - +last.m[2] + 1) * elapsed) / started);
+}
+
+/** "less than a minute left", "about 3 min left", "about 2 h left"; empty for a missing or nonsense estimate. */
+export function formatTimeLeft(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 60_000) return 'less than a minute left';
+  const min = Math.ceil(ms / 60_000);
+  return min < 60 ? `about ${min} min left` : `about ${Math.round(min / 60)} h left`;
+}
+
 const CANT_CANCEL = "The import can't be cancelled once it starts.";
 
 const LOG_DARK: Record<LogType, string> = {
@@ -255,6 +288,7 @@ export function RunView({
   // The latest "<Verb> chunk N / M" line, found from the end.
   let chunk: RegExpExecArray | null = null;
   if (running) for (let i = logs.length - 1; i >= 0 && !chunk; i--) chunk = CHUNK.exec(logs[i].text);
+  const left = chunk && formatTimeLeft(timeLeft(logs));
   const H: ElementType = compact ? 'h2' : 'h1';
   // The full page's body is the page's <main>; the footer below sits outside it so it stays a contentinfo landmark.
   // Compact lives inside the panel's own <main>.
@@ -548,12 +582,16 @@ export function RunView({
           {!failed && (
             <>
               <Progress value={percent} aria-label={`${w.label} progress`} className="bg-primary-100 h-2.5" />
-              <p aria-live="polite" className="text-neutral-fg text-sm">
-                {chunk && (
-                  <>
-                    {chunk[1]} chunk <strong className="font-semibold">{chunk[2]} of {chunk[3]}</strong>
-                  </>
-                )}
+              <p className="text-neutral-fg flex flex-wrap gap-x-2 text-sm">
+                <span aria-live="polite">
+                  {chunk && (
+                    <>
+                      {chunk[1]} chunk <strong className="font-semibold">{chunk[2]} of {chunk[3]}</strong>
+                    </>
+                  )}
+                </span>
+                {/* Not live: the chunk count above already announces each step. */}
+                {left && <span>{`· ${left}`}</span>}
               </p>
             </>
           )}
