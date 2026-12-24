@@ -22,7 +22,7 @@ type Exec = (cb: RunCallbacks, signal: AbortSignal) => Promise<boolean>;
 /**
  * The state of one transfer, export or install run, shared by the flows.
  * - `run` is null until `start`, and always starts as running, so RunView never sees running=false with no result.
- * - A second `start` while a run is in progress is ignored; leaving (unmount) aborts it.
+ * - A second `start` while a run is in progress is ignored; leaving (unmount) aborts it, and closing the tab asks first.
  * - `exec` does the work and returns whether it succeeded; a throw counts as a failure and is logged.
  * - Callbacks from a run that is no longer the current one are ignored (a history write can finish after the next start).
  * - Put `headingRef` on the element that holds RunView: its heading (h1, or h2 in compact) is focused when the result arrives.
@@ -34,6 +34,18 @@ export function useRun() {
   // Counts starts, so each run's callbacks know whether theirs is still the current run.
   const latest = useRef(0);
   useEffect(() => () => abort.current?.abort(), []);
+
+  // While a run is in progress, closing or reloading the tab asks first.
+  const running = !!run?.running;
+  useEffect(() => {
+    if (!running) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [running]);
 
   // Announce completion or failure: move focus to the run heading.
   const headingRef = useRef<HTMLDivElement>(null);
@@ -90,7 +102,7 @@ export function useRun() {
 
   return {
     run,
-    running: !!run?.running,
+    running,
     headingRef,
     start,
     cancel: () => abort.current?.abort(),
