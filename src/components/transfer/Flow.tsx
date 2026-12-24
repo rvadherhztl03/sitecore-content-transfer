@@ -238,6 +238,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     latest.current = { canStart, trees, route };
   });
 
+  // Runs after withHistory's own onBackup (the run passes it in `cb`), which keeps the backup's name and checksum for Restore from backup.
   const onBackup = (blob: Blob, env: Env) => {
     const pkg = { target: env, blob, name: backupName(env.name) };
     setBackupZips((zips) => [...zips, pkg]);
@@ -262,7 +263,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
       { labels, source: src, targets: envs },
       withHistory(client, record, async (cb, signal) => {
         const opts = { source: src, targets: plan, trees, language: lang.code, languageLabel: lang.label, publish };
-        const { ok, results } = await runLanguageCopy(client, opts, { ...cb, onBackup }, signal);
+        const { ok, results } = await runLanguageCopy(client, opts, { ...cb, onBackup: (zip, env) => { cb.onBackup?.(zip, env); onBackup(zip, env); } }, signal);
         // The result screen and the report go on covering every target of the first run.
         setLanguageResults(retry ? mergeResults(retry, results) : results);
         return ok;
@@ -318,7 +319,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     void runner.start(
       { labels: steps.labels, source: src, targets },
       withHistory(client, record, (cb, signal) =>
-        runTransfer(client, { source: src, targets: plan, database: DATABASE, dataTrees: trees, publish }, { ...cb, onBackup }, signal),
+        runTransfer(client, { source: src, targets: plan, database: DATABASE, dataTrees: trees, publish }, { ...cb, onBackup: (zip, env) => { cb.onBackup?.(zip, env); onBackup(zip, env); } }, signal),
       ),
     );
   };
