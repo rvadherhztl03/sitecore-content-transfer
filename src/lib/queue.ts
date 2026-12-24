@@ -72,7 +72,7 @@ const oneOf = <T extends string>(options: { value: T }[], value: unknown, fallba
   options.find((o) => o.value === value)?.value ?? fallback;
 
 // Older lists can name LatestWin, which the API doesn't support: keep the target's item rather than fall back
-// to the default, which deletes everything below.
+// to the default, which overwrites it.
 const retired = (strategy: unknown) => (strategy === 'LatestWin' ? 'KeepExistingItem' : strategy);
 
 /** The list as a file's text: the plain array `parseQueueJson` reads back as the same rows. */

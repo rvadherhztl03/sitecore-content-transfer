@@ -71,18 +71,23 @@ export function formatDuration(ms: number): string {
  * error whose line doesn't. Falls back to quoting the error itself.
  */
 export function failureText(logs: LogLine[], noun: string, to: string): string {
-  const error = logs.findLast((l) => l.type === 'error')?.text;
-  if (!error) return logs.some((l) => l.text === 'Cancelled.') ? `The ${noun} was cancelled.` : 'See the activity log for details.';
+  const at = logs.findLastIndex((l) => l.type === 'error');
+  // A cancel after an earlier error (a failed publish the run went on from) is what stopped it.
+  if (logs.findLastIndex((l) => l.text === 'Cancelled.') > at) return `The ${noun} was cancelled.`;
+  if (at < 0) return 'See the activity log for details.';
+  const error = logs[at].text;
+  // Item paths (an error page named Unauthorized, a folder named network) say nothing about the cause.
+  const cause = error.replace(/\/sitecore\/[^,]*/gi, '');
   // sdk.call turns HTTP 401/403 into "The app can't access <env>. Grant it in Cloud Portal …".
-  const denied = /can't access (.+?)\. Grant/.exec(error);
-  if (denied || /access denied|unauthori[sz]ed|forbidden/i.test(error)) {
+  const denied = /can't access (.+?)\. Grant/.exec(cause);
+  if (denied || /access denied|unauthori[sz]ed|forbidden/i.test(cause)) {
     const env = denied?.[1] ?? to;
     return `The app isn't allowed to use ${env}. Ask an admin to check its access to ${env} in Cloud Portal.`;
   }
-  if (/timed out|didn't answer in time|HTTP (429|502|503|504)|failed to fetch|network/i.test(error)) {
+  if (/timed out|didn't answer in time|HTTP (429|502|503|504)|failed to fetch|network/i.test(cause)) {
     return "Sitecore didn't answer in time or was too busy. Wait a minute, then press Try again.";
   }
-  if (/package is damaged/i.test(error)) return 'The package file is damaged, so nothing was written. Export it again and install the new file.';
+  if (/package is damaged/i.test(cause)) return 'The package file is damaged, so nothing was written. Export it again and install the new file.';
   return `It stopped with this error: “${error.length > 200 ? `${error.slice(0, 200)}…` : error}”`;
 }
 
@@ -288,7 +293,8 @@ export function RunView({
   // The latest "<Verb> chunk N / M" line, found from the end.
   let chunk: RegExpExecArray | null = null;
   if (running) for (let i = logs.length - 1; i >= 0 && !chunk; i--) chunk = CHUNK.exec(logs[i].text);
-  const left = chunk && formatTimeLeft(timeLeft(logs));
+  // Only while chunks are still to start: after the last one comes the import, which this rate says nothing about.
+  const left = chunk && +chunk[2] < +chunk[3] && formatTimeLeft(timeLeft(logs));
   const H: ElementType = compact ? 'h2' : 'h1';
   // The full page's body is the page's <main>; the footer below sits outside it so it stays a contentinfo landmark.
   // Compact lives inside the panel's own <main>.

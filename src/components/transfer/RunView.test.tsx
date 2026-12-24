@@ -332,6 +332,11 @@ describe('timeLeft', () => {
     expect(screen.getByText('· less than a minute left')).toBeInTheDocument();
   });
 
+  it('hides the estimate once the last chunk has started (the import that follows is not measured)', () => {
+    setup({ logs: [line('Copying chunk 1 / 12', 0), line('Copying chunk 12 / 12', 10_000)] });
+    expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
+  });
+
   it('shows no estimate without enough signal', () => {
     setup();
     expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
@@ -366,6 +371,13 @@ describe('failureText', () => {
   it('says a cancelled run was cancelled, and points at the log when there is no error', () => {
     expect(failureText([...LOGS, { time: '10:45:00', text: 'Cancelled.', type: 'warning' }], 'export', 'QA')).toBe('The export was cancelled.');
     expect(failureText(LOGS, 'transfer', 'QA')).toBe('See the activity log for details.');
+  });
+
+  it('reads the cause, not item paths, and a cancel after an earlier error was a cancel', () => {
+    const line = '2 items not written to QA: /sitecore/content/Acme/Unauthorized, /sitecore/content/network. Try again writes only those.';
+    expect(failureText(err(line), 'transfer', 'QA')).toBe(`It stopped with this error: “${line}”`);
+    const cancelled: LogLine[] = [...err('Publish timed out'), { time: '10:46:00', text: 'Cancelled.', type: 'warning' }];
+    expect(failureText(cancelled, 'transfer', 'QA')).toBe('The transfer was cancelled.');
   });
 
   it('is shown on a failed run', () => {
