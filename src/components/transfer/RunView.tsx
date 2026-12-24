@@ -1,4 +1,5 @@
 import { copyCounts, listOf } from '@/components/transfer/copy';
+import { download, logName } from '@/components/transfer/download';
 import { ActionBar } from '@/components/transfer/Layout';
 import { TypedConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import { Button } from '@/components/ui/button';
@@ -12,7 +13,8 @@ import { cn } from '@/lib/utils';
 import { mdiAlertCircle, mdiCheck, mdiChevronDown } from '@mdi/js';
 import { useEffect, useId, useRef, useState, type ElementType } from 'react';
 
-export type LogLine = { text: string; type: LogType; time: string };
+/** `at`: when it was logged (ms since epoch), for the time-left estimate. */
+export type LogLine = { text: string; type: LogType; time: string; at?: number };
 export type RunKind = 'transfer' | 'export' | 'install' | 'restore' | 'language';
 /**
  * What the package holds; leave out `itemCount` when it isn't known (a bare .raif has no item list). `processed` and
@@ -62,6 +64,26 @@ export function formatDuration(ms: number): string {
   if (h) return m ? `${h} h ${m} min` : `${h} h`;
   if (m) return s ? `${m} min ${s} s` : `${m} min`;
   return `${s} s`;
+}
+
+/**
+ * Why a run failed, in plain words with what to do next, from its last error line. `to` names the target for an access
+ * error whose line doesn't. Falls back to quoting the error itself.
+ */
+export function failureText(logs: LogLine[], noun: string, to: string): string {
+  const error = logs.findLast((l) => l.type === 'error')?.text;
+  if (!error) return logs.some((l) => l.text === 'Cancelled.') ? `The ${noun} was cancelled.` : 'See the activity log for details.';
+  // sdk.call turns HTTP 401/403 into "The app can't access <env>. Grant it in Cloud Portal …".
+  const denied = /can't access (.+?)\. Grant/.exec(error);
+  if (denied || /access denied|unauthori[sz]ed|forbidden/i.test(error)) {
+    const env = denied?.[1] ?? to;
+    return `The app isn't allowed to use ${env}. Ask an admin to check its access to ${env} in Cloud Portal.`;
+  }
+  if (/timed out|didn't answer in time|HTTP (429|502|503|504)|failed to fetch|network/i.test(error)) {
+    return "Sitecore didn't answer in time or was too busy. Wait a minute, then press Try again.";
+  }
+  if (/package is damaged/i.test(error)) return 'The package file is damaged, so nothing was written. Export it again and install the new file.';
+  return `It stopped with this error: “${error.length > 200 ? `${error.slice(0, 200)}…` : error}”`;
 }
 
 type Words = {
@@ -139,6 +161,38 @@ const STEP_TONE: Record<StepStatus, string> = {
 const COPY_TEXT = { idle: 'Copy log', copied: 'Copied', failed: 'Copy failed' };
 // The engine logs "<Verb> chunk N / M"; the latest such line is the live counter.
 const CHUNK = /(\w+) chunk (\d+) \/ (\d+)/i;
+
+/**
+ * About how long the current "<Verb> chunk N / M" phase has left (ms), from the rate its chunk lines came in so far.
+ * Null until a chunk after the first has started at least 5 s after it, or without `at` times.
+ * ponytail: counts chunk starts, not completions; fine at steady state with chunks running 8 at a time.
+ */
+export function timeLeft(logs: LogLine[]): number | null {
+  let last: { m: RegExpExecArray; at?: number } | undefined;
+  let first: typeof last;
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const m = CHUNK.exec(logs[i].text);
+    if (!m) continue;
+    // Back to the phase's first line: same verb and total, counting down (a later target restarts at 1).
+    if (last && (m[1] !== last.m[1] || m[3] !== last.m[3] || +m[2] >= +first!.m[2])) break;
+    first = { m, at: logs[i].at };
+    last ??= first;
+  }
+  if (!last || !first || last.at === undefined || first.at === undefined) return null;
+  const started = +last.m[2] - +first.m[2];
+  const elapsed = last.at - first.at;
+  if (started < 1 || elapsed < 5000) return null;
+  return Math.max(0, ((+last.m[3] - +last.m[2] + 1) * elapsed) / started);
+}
+
+/** "less than a minute left", "about 3 min left", "about 2 h left"; empty for a missing or nonsense estimate. */
+export function formatTimeLeft(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 60_000) return 'less than a minute left';
+  const min = Math.ceil(ms / 60_000);
+  return min < 60 ? `about ${min} min left` : `about ${Math.round(min / 60)} h left`;
+}
+
 const CANT_CANCEL = "The import can't be cancelled once it starts.";
 
 const LOG_DARK: Record<LogType, string> = {
@@ -213,11 +267,12 @@ export function RunView({
   const [copy, setCopy] = useState<keyof typeof COPY_TEXT>('idle');
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
+  const logText = () => logs.map((l) => `${l.time} ${l.text}`).join('\n');
   const copyLog = async () => {
     let next: 'copied' | 'failed' = 'copied';
     try {
       // Throws a TypeError when there is no clipboard (common in the XM Cloud iframe), so it lands in the catch.
-      await navigator.clipboard.writeText(logs.map((l) => `${l.time} ${l.text}`).join('\n'));
+      await navigator.clipboard.writeText(logText());
     } catch {
       next = 'failed';
     }
@@ -233,13 +288,15 @@ export function RunView({
   // The latest "<Verb> chunk N / M" line, found from the end.
   let chunk: RegExpExecArray | null = null;
   if (running) for (let i = logs.length - 1; i >= 0 && !chunk; i--) chunk = CHUNK.exec(logs[i].text);
+  const left = chunk && formatTimeLeft(timeLeft(logs));
   const H: ElementType = compact ? 'h2' : 'h1';
   // The full page's body is the page's <main>; the footer below sits outside it so it stays a contentinfo landmark.
   // Compact lives inside the panel's own <main>.
   const Body: ElementType = compact ? 'div' : 'main';
 
-  const copyButton = (
-    <>
+  // Download log works where the clipboard doesn't (often inside the XM Cloud iframe).
+  const logButtons = (
+    <span className="flex flex-wrap gap-2">
       <Button
         type="button"
         variant="outline"
@@ -250,10 +307,20 @@ export function RunView({
       >
         {COPY_TEXT[copy]}
       </Button>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-9 rounded-[10px] px-3 text-[13px] pointer-coarse:h-11"
+        disabled={logs.length === 0}
+        onClick={() => download(new Blob([logText()], { type: 'text/plain' }), logName(kind, targets?.[0]?.name ?? source?.name ?? 'run'))}
+      >
+        Download log
+      </Button>
       <span role="status" className="sr-only">
         {copy === 'idle' ? '' : COPY_TEXT[copy]}
       </span>
-    </>
+    </span>
   );
   const homeButton = (
     <Button type="button" variant="outline" className={BTN} onClick={onHome}>
@@ -294,7 +361,7 @@ export function RunView({
     <div className={cn(CARD, 'flex min-w-0 flex-col overflow-hidden', !compact && 'flex-[1.3_1_420px]')}>
       <div className="flex items-center justify-between gap-3 border-b px-4 py-3.5">
         <h2 className="text-base font-semibold">Activity</h2>
-        {copyButton}
+        {logButtons}
       </div>
       <div
         ref={logRef}
@@ -456,7 +523,7 @@ export function RunView({
             <div className="flex flex-col gap-0.5 font-mono">
               <Lines logs={logs} />
             </div>
-            <div className="flex justify-end">{copyButton}</div>
+            <div className="flex justify-end">{logButtons}</div>
           </div>
         </details>
       </Body>
@@ -493,7 +560,7 @@ export function RunView({
                 <H className={cn('leading-tight font-semibold break-words', compact ? 'text-lg' : 'text-2xl')}>
                   {failed ? w.failed : w.running(from, to)}
                 </H>
-                {failed && <p className="text-neutral-fg text-sm">See the activity log for details.</p>}
+                {failed && <p className="text-neutral-fg text-sm break-words">{failureText(logs, w.noun, to)}</p>}
                 {failed && finished.length > 0 && (
                   <p className="text-neutral-fg text-sm break-words">
                     {`${listOf(finished.map((t) => t.name))} got the content before the transfer stopped, so Try again leaves ${finished.length === 1 ? 'it' : 'them'} out.`}
@@ -515,12 +582,16 @@ export function RunView({
           {!failed && (
             <>
               <Progress value={percent} aria-label={`${w.label} progress`} className="bg-primary-100 h-2.5" />
-              <p aria-live="polite" className="text-neutral-fg text-sm">
-                {chunk && (
-                  <>
-                    {chunk[1]} chunk <strong className="font-semibold">{chunk[2]} of {chunk[3]}</strong>
-                  </>
-                )}
+              <p className="text-neutral-fg flex flex-wrap gap-x-2 text-sm">
+                <span aria-live="polite">
+                  {chunk && (
+                    <>
+                      {chunk[1]} chunk <strong className="font-semibold">{chunk[2]} of {chunk[3]}</strong>
+                    </>
+                  )}
+                </span>
+                {/* Not live: the chunk count above already announces each step. */}
+                {left && <span>{`· ${left}`}</span>}
               </p>
             </>
           )}

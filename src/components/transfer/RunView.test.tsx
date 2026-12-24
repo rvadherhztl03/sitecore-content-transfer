@@ -1,4 +1,4 @@
-import { RunView, formatDuration, type LogLine, type RunKind } from '@/components/transfer/RunView';
+import { RunView, failureText, formatDuration, formatTimeLeft, timeLeft, type LogLine, type RunKind } from '@/components/transfer/RunView';
 import type { Env } from '@/lib/sdk';
 import type { StepStatus } from '@/lib/transfer';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -281,6 +281,99 @@ describe('RunView complete', () => {
   });
 });
 
+describe('formatTimeLeft', () => {
+  it.each([
+    [null, ''],
+    [NaN, ''],
+    [Infinity, ''],
+    [-1, ''],
+    [0, 'less than a minute left'],
+    [59_000, 'less than a minute left'],
+    [60_000, 'about 1 min left'],
+    [125_000, 'about 3 min left'],
+    [59 * 60_000, 'about 59 min left'],
+    [60 * 60_000, 'about 1 h left'],
+    [150 * 60_000, 'about 3 h left'],
+  ])('%s → "%s"', (ms, text) => expect(formatTimeLeft(ms)).toBe(text));
+});
+
+describe('timeLeft', () => {
+  const line = (text: string, at?: number): LogLine => ({ time: '', text, type: 'info', at });
+
+  it('projects the rest of the phase from the rate its chunks started at', () => {
+    // 4 more chunks in 10 s; chunks 5..12 (8) left → 20 s.
+    expect(timeLeft([line('Copying chunk 1 / 12', 0), line('Waiting', 4000), line('Copying chunk 5 / 12', 10_000)])).toBe(20_000);
+  });
+
+  it('is null without enough signal: one chunk, under 5 s, or no times', () => {
+    expect(timeLeft([])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12', 0)])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12', 0), line('Copying chunk 8 / 12', 4999)])).toBeNull();
+    expect(timeLeft([line('Copying chunk 1 / 12'), line('Copying chunk 8 / 12')])).toBeNull();
+  });
+
+  it('times only the current phase: another verb, total or target before it is left out', () => {
+    const logs = [
+      line('Backup chunk 1 / 3', 0),
+      line('Backup chunk 3 / 3', 60_000),
+      line('Copying chunk 1 / 4', 100_000),
+      line('Copying chunk 4 / 4', 160_000),
+      // The next target restarts at 1.
+      line('Copying chunk 1 / 4', 200_000),
+      line('Copying chunk 2 / 4', 210_000),
+    ];
+    expect(timeLeft(logs)).toBe(30_000);
+    expect(timeLeft(logs.slice(0, 3))).toBeNull();
+  });
+
+  it('shows the estimate next to the chunk count, outside the live region', () => {
+    const { container } = setup({ logs: [line('Copying chunk 1 / 12', 0), line('Copying chunk 5 / 12', 10_000)] });
+    expect(container.querySelector('[aria-live="polite"]')).toHaveTextContent(/^Copying chunk 5 of 12$/);
+    expect(screen.getByText('· less than a minute left')).toBeInTheDocument();
+  });
+
+  it('shows no estimate without enough signal', () => {
+    setup();
+    expect(screen.queryByText(/left$/)).not.toBeInTheDocument();
+  });
+});
+
+describe('failureText', () => {
+  const err = (text: string): LogLine[] => [...LOGS, { time: '10:45:00', text, type: 'error' }, { time: '10:45:01', text: 'Cleaned up', type: 'info' }];
+  const busy = "Sitecore didn't answer in time or was too busy. Wait a minute, then press Try again.";
+  it.each([
+    [
+      "The app can't access Acme · QA. Grant it in Cloud Portal → app → environment access.",
+      "The app isn't allowed to use Acme · QA. Ask an admin to check its access to Acme · QA in Cloud Portal.",
+    ],
+    ['Access denied', "The app isn't allowed to use the target. Ask an admin to check its access to the target in Cloud Portal."],
+    ['[client SDK] Request timed out', busy],
+    ['HTTP 503: Service Unavailable', busy],
+    ['Failed to fetch', busy],
+    [
+      "The package is damaged: chunk 2 doesn't match its checksum. Nothing was written.",
+      'The package file is damaged, so nothing was written. Export it again and install the new file.',
+    ],
+    ['HTTP 500: Internal Server Error', 'It stopped with this error: “HTTP 500: Internal Server Error”'],
+  ])('%s', (line, text) => expect(failureText(err(line), 'transfer', 'the target')).toBe(text));
+
+  it('uses the last error line, and clips a long one', () => {
+    const logs: LogLine[] = [...err('HTTP 500: first'), { time: '10:46:00', text: 'HTTP 500: second', type: 'error' }];
+    expect(failureText(logs, 'transfer', 'QA')).toBe('It stopped with this error: “HTTP 500: second”');
+    expect(failureText(err('x'.repeat(300)), 'transfer', 'QA')).toBe(`It stopped with this error: “${'x'.repeat(200)}…”`);
+  });
+
+  it('says a cancelled run was cancelled, and points at the log when there is no error', () => {
+    expect(failureText([...LOGS, { time: '10:45:00', text: 'Cancelled.', type: 'warning' }], 'export', 'QA')).toBe('The export was cancelled.');
+    expect(failureText(LOGS, 'transfer', 'QA')).toBe('See the activity log for details.');
+  });
+
+  it('is shown on a failed run', () => {
+    setup({ running: false, result: 'fail', logs: err('[client SDK] Request timed out') });
+    expect(screen.getByText(busy)).toBeInTheDocument();
+  });
+});
+
 describe('RunView failed', () => {
   it.each([
     ['transfer', 'Transfer failed'],
@@ -379,6 +472,31 @@ describe('RunView Copy log', () => {
   it('is also available in the collapsed log of a finished run', () => {
     done('transfer');
     expect(screen.getByRole('button', { name: 'Copy log' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download log' })).toBeInTheDocument();
+  });
+});
+
+describe('RunView Download log', () => {
+  it('saves the "<time> <text>" lines as a .txt named for the kind, target and time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 24, 9, 5));
+    let blob!: Blob;
+    Object.assign(URL, { createObjectURL: vi.fn((b: Blob) => ((blob = b), 'blob:log')), revokeObjectURL: vi.fn() });
+    const names: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      names.push(this.download);
+    });
+    setup();
+    fireEvent.click(screen.getByRole('button', { name: 'Download log' }));
+    expect(names).toEqual(['transfer-log-Acme · QA-2026-12-24-0905.txt']);
+    expect(blob.type).toBe('text/plain');
+    expect(await blob.text()).toBe(LOGS.map((l) => `${l.time} ${l.text}`).join('\n'));
+    click.mockRestore();
+  });
+
+  it('is disabled without logs', () => {
+    setup({ logs: [] });
+    expect(screen.getByRole('button', { name: 'Download log' })).toBeDisabled();
   });
 });
 
