@@ -193,6 +193,8 @@ describe('ContentTree', () => {
       expect(screen.getByRole('checkbox', { name: 'Select /sitecore/content/acme/home/Page' })).toBeChecked();
       expect(screen.getByRole('treeitem', { name: 'Page' })).toHaveAttribute('aria-selected', 'true');
       expect(calls.at(-1)?.params.body.variables.path).toBe('/sitecore/content/acme/home');
+      // The pick remounts the picker: it keeps focus, so arrow keys can step on to the next site.
+      expect(screen.getByLabelText('Start from')).toHaveFocus();
     });
 
     it('offers only All content when the sites cannot be listed', async () => {
@@ -225,6 +227,8 @@ describe('ContentTree', () => {
     expect(await screen.findByText('b')).toBeInTheDocument();
     expect(screen.getByText('a')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Show more' })).not.toBeInTheDocument();
+    // The button is gone, so focus moves to the first added row rather than dropping to the page.
+    expect(screen.getByRole('treeitem', { name: 'b' })).toHaveFocus();
     expect(calls.filter((c) => c.key === 'xmc.authoring.graphql').at(-1)?.params.body.variables.after).toBe('c1');
   });
 

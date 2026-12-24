@@ -37,6 +37,8 @@ export function ContentTree(props: Props) {
 function Browser(props: Props) {
   const [root, setRoot] = useState(ALL);
   const [sites, setSites] = useState<SiteRoot[]>([]);
+  // A pick remounts the tree and the picker with it: focus the new picker so arrow keys can keep stepping through sites.
+  const [picked, setPicked] = useState(false);
 
   // The Sites API's shapes aren't verified live: if it fails or lists nothing, the picker only offers All content.
   useEffect(() => {
@@ -57,7 +59,11 @@ function Browser(props: Props) {
       <span className="text-muted-foreground shrink-0">Start from</span>
       <select
         value={root}
-        onChange={(e) => setRoot(e.target.value)}
+        autoFocus={picked}
+        onChange={(e) => {
+          setPicked(true);
+          setRoot(e.target.value);
+        }}
         className="focus-visible:ring-primary/50 h-9 min-w-0 flex-1 rounded-lg border bg-white px-2 text-sm outline-none focus-visible:ring-[3px] pointer-coarse:h-11"
       >
         <option value={ALL}>All content</option>
@@ -80,6 +86,8 @@ function Tree({ client, env, selectedPaths, onToggle, title, root, picker }: Pro
   const [focused, setFocused] = useState<string | null>(null);
   const alive = useRef(true);
   const rows = useRef(new Map<string, HTMLElement>());
+  // The first row Show more added, focused once it renders (the button may be gone by then).
+  const shown = useRef<string | null>(null);
   const selected = useMemo(() => new Set(selectedPaths), [selectedPaths]);
 
   const load = async (path: string) => {
@@ -99,6 +107,7 @@ function Tree({ client, env, selectedPaths, onToggle, title, root, picker }: Pro
     try {
       const next = await fetchChildren(client, env, path, page.next);
       entry = { nodes: [...page.nodes, ...next.nodes], next: next.next };
+      shown.current = next.nodes[0]?.path ?? null;
     } catch (e) {
       entry = { ...page, more: { error: e instanceof Error ? e.message : String(e) } };
     }
@@ -114,6 +123,13 @@ function Tree({ client, env, selectedPaths, onToggle, title, root, picker }: Pro
     // Mount only: this component is remounted per environment and root (see ContentTree).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (shown.current && rows.current.has(shown.current)) {
+      focusRow(shown.current);
+      shown.current = null;
+    }
+  });
 
   const toggle = (path: string, isOpen: boolean) => {
     setOpen((o) => ({ ...o, [path]: isOpen }));
@@ -280,8 +296,8 @@ function Tree({ client, env, selectedPaths, onToggle, title, root, picker }: Pro
           variant="link"
           size="xs"
           className="pointer-coarse:h-11"
-          disabled={entry.more === 'loading'}
-          onClick={() => void loadMore(path, entry)}
+          aria-disabled={entry.more === 'loading'}
+          onClick={() => entry.more !== 'loading' && void loadMore(path, entry)}
         >
           {entry.more === 'loading' ? 'Loading…' : 'Show more'}
         </Button>

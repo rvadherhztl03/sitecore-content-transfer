@@ -35,10 +35,18 @@ const PILL = 'inline-flex shrink-0 rounded-full px-2.5 py-1 text-xs font-semibol
 function RestoreBackup({ backup, onRestore }: { backup: NonNullable<HistoryEntry['backup']>; onRestore(file: File): void }) {
   const [error, setError] = useState<string>();
   const inputRef = useRef<HTMLInputElement>(null);
+  // Hashing a big zip takes a while: once the user has left this entry, a late answer neither opens Install nor shows an error.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => void (alive.current = false);
+  }, []);
   const check = async (file: File | undefined) => {
     if (!file) return;
     setError(undefined);
-    if ((await sha256(file)) === backup.sha256) onRestore(file);
+    const match = (await sha256(file)) === backup.sha256;
+    if (!alive.current) return;
+    if (match) onRestore(file);
     else setError(`That isn't the backup taken before this run (expected ${backup.name}). Nothing was changed.`);
   };
   return (

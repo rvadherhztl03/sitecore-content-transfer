@@ -35,7 +35,10 @@ export function App({ client }: { client: SdkClient | null }) {
   // The flows capture their defaults when they mount, so they only mount once the environments are in.
   const ready = !!client && !loading && !error;
   // Environments reloading under an open flow: back to Home, so the flow remounts with the new list.
-  if (screen !== 'home' && !ready) setScreen('home');
+  if (screen !== 'home' && !ready) {
+    setScreen('home');
+    setRestore(undefined);
+  }
 
   // Opens a screen; environment ids this app can no longer reach are dropped.
   const open = useCallback(
