@@ -64,6 +64,26 @@ export function formatDuration(ms: number): string {
   return `${s} s`;
 }
 
+/**
+ * Why a run failed, in plain words with what to do next, from its last error line. `to` names the target for an access
+ * error whose line doesn't. Falls back to quoting the error itself.
+ */
+export function failureText(logs: LogLine[], noun: string, to: string): string {
+  const error = logs.findLast((l) => l.type === 'error')?.text;
+  if (!error) return logs.some((l) => l.text === 'Cancelled.') ? `The ${noun} was cancelled.` : 'See the activity log for details.';
+  // sdk.call turns HTTP 401/403 into "The app can't access <env>. Grant it in Cloud Portal …".
+  const denied = /can't access (.+?)\. Grant/.exec(error);
+  if (denied || /access denied|unauthori[sz]ed|forbidden/i.test(error)) {
+    const env = denied?.[1] ?? to;
+    return `The app isn't allowed to use ${env}. Ask an admin to check its access to ${env} in Cloud Portal.`;
+  }
+  if (/timed out|didn't answer in time|HTTP (429|502|503|504)|failed to fetch|network/i.test(error)) {
+    return "Sitecore didn't answer in time or was too busy. Wait a minute, then press Try again.";
+  }
+  if (/package is damaged/i.test(error)) return 'The package file is damaged, so nothing was written. Export it again and install the new file.';
+  return `It stopped with this error: “${error.length > 200 ? `${error.slice(0, 200)}…` : error}”`;
+}
+
 type Words = {
   label: string;
   noun: string;
@@ -493,7 +513,7 @@ export function RunView({
                 <H className={cn('leading-tight font-semibold break-words', compact ? 'text-lg' : 'text-2xl')}>
                   {failed ? w.failed : w.running(from, to)}
                 </H>
-                {failed && <p className="text-neutral-fg text-sm">See the activity log for details.</p>}
+                {failed && <p className="text-neutral-fg text-sm break-words">{failureText(logs, w.noun, to)}</p>}
                 {failed && finished.length > 0 && (
                   <p className="text-neutral-fg text-sm break-words">
                     {`${listOf(finished.map((t) => t.name))} got the content before the transfer stopped, so Try again leaves ${finished.length === 1 ? 'it' : 'them'} out.`}

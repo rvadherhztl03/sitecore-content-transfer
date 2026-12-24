@@ -1,4 +1,4 @@
-import { RunView, formatDuration, type LogLine, type RunKind } from '@/components/transfer/RunView';
+import { RunView, failureText, formatDuration, type LogLine, type RunKind } from '@/components/transfer/RunView';
 import type { Env } from '@/lib/sdk';
 import type { StepStatus } from '@/lib/transfer';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -278,6 +278,42 @@ describe('RunView complete', () => {
     expect(details).not.toHaveAttribute('open');
     expect(within(details!).getByText('Activity log').tagName).toBe('SUMMARY');
     expect(details).toContainElement(screen.getByText('Copying chunk 7 / 12'));
+  });
+});
+
+describe('failureText', () => {
+  const err = (text: string): LogLine[] => [...LOGS, { time: '10:45:00', text, type: 'error' }, { time: '10:45:01', text: 'Cleaned up', type: 'info' }];
+  const busy = "Sitecore didn't answer in time or was too busy. Wait a minute, then press Try again.";
+  it.each([
+    [
+      "The app can't access Acme · QA. Grant it in Cloud Portal → app → environment access.",
+      "The app isn't allowed to use Acme · QA. Ask an admin to check its access to Acme · QA in Cloud Portal.",
+    ],
+    ['Access denied', "The app isn't allowed to use the target. Ask an admin to check its access to the target in Cloud Portal."],
+    ['[client SDK] Request timed out', busy],
+    ['HTTP 503: Service Unavailable', busy],
+    ['Failed to fetch', busy],
+    [
+      "The package is damaged: chunk 2 doesn't match its checksum. Nothing was written.",
+      'The package file is damaged, so nothing was written. Export it again and install the new file.',
+    ],
+    ['HTTP 500: Internal Server Error', 'It stopped with this error: “HTTP 500: Internal Server Error”'],
+  ])('%s', (line, text) => expect(failureText(err(line), 'transfer', 'the target')).toBe(text));
+
+  it('uses the last error line, and clips a long one', () => {
+    const logs: LogLine[] = [...err('HTTP 500: first'), { time: '10:46:00', text: 'HTTP 500: second', type: 'error' }];
+    expect(failureText(logs, 'transfer', 'QA')).toBe('It stopped with this error: “HTTP 500: second”');
+    expect(failureText(err('x'.repeat(300)), 'transfer', 'QA')).toBe(`It stopped with this error: “${'x'.repeat(200)}…”`);
+  });
+
+  it('says a cancelled run was cancelled, and points at the log when there is no error', () => {
+    expect(failureText([...LOGS, { time: '10:45:00', text: 'Cancelled.', type: 'warning' }], 'export', 'QA')).toBe('The export was cancelled.');
+    expect(failureText(LOGS, 'transfer', 'QA')).toBe('See the activity log for details.');
+  });
+
+  it('is shown on a failed run', () => {
+    setup({ running: false, result: 'fail', logs: err('[client SDK] Request timed out') });
+    expect(screen.getByText(busy)).toBeInTheDocument();
   });
 });
 
