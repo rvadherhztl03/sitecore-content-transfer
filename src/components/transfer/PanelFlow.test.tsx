@@ -143,7 +143,7 @@ describe('PanelFlow', () => {
       expect(screen.getByText(HOME)).toBeInTheDocument();
       expect(screen.getByLabelText('To')).toHaveTextContent('Choose an environment');
       expect(screen.getByLabelText('Include')).toHaveTextContent('This page + all subpages');
-      expect(screen.getByLabelText('If it already exists on the target')).toHaveTextContent('Replace this page only');
+      expect(screen.getByLabelText('If it already exists on the target')).toHaveTextContent('Replace matching pages, delete nothing');
       expect(send()).toHaveAccessibleName('Send to target');
       expect(send()).toBeDisabled();
       expect(screen.getByText("You'll confirm before anything is written.")).toBeInTheDocument();
@@ -177,7 +177,7 @@ describe('PanelFlow', () => {
       fireEvent.keyDown(screen.getByLabelText('If it already exists on Acme · QA'), { key: 'Enter' });
       expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual([
         'Replace it and everything below',
-        'Replace this page only',
+        'Replace matching pages, delete nothing',
         "Keep what's there",
       ]);
     });
@@ -230,7 +230,7 @@ describe('PanelFlow', () => {
       expect(within(review).getByText(QA)).toBeInTheDocument();
       expect(within(review).getByText(HOME)).toBeInTheDocument();
       expect(within(review).getByText('This page + all subpages')).toBeInTheDocument();
-      expect(within(review).getByText('Replace this page only')).toBeInTheDocument();
+      expect(within(review).getByText('Replace matching pages, delete nothing')).toBeInTheDocument();
       expect(screen.queryByRole('note')).not.toBeInTheDocument();
       expect(screen.getByText(/You can cancel until the import into Acme · QA starts/)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled();

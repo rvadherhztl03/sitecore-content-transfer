@@ -171,7 +171,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const routeOk = !!source && !!target;
   const page = held ?? (pagePath ? { name: pageName, path: pagePath } : undefined);
   const prodChecked = !!target && prodFor === target.id;
-  const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages');
+  const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages', 'Replace matching pages, delete nothing');
   const dataTrees: DataTree[] = held ? [...extra, { itemPath: held.path, scope, mergeStrategy: merge }] : [];
   // A target whose settings are still being read may turn out to be blocked or production: Start waits for them.
   const confirmed = !!held && routeOk && target.settings !== 'loading' && !(needsTypedConfirm(target, dataTrees) && !prodChecked);

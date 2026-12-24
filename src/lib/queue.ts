@@ -14,13 +14,14 @@ export const MERGES: { value: MergeStrategy; label: string; long: string }[] = [
 
 /**
  * The merge options for a scope. Replacing (deleting) everything below is only offered with "+ Everything below".
- * "+ Children" replaces the item and each child on its own, so its item-only option is named `childrenReplace`.
+ * "+ Children" and "+ Everything below" replace each item they bring on its own, so their item-only option is renamed
+ * (`childrenReplace`, `treeReplace`): "this item only" would undersell it.
  */
-export const mergesFor = (scope: Scope, merges = MERGES, childrenReplace = 'Replace it and its children') => {
-  if (scope === 'ItemAndDescendants') return merges;
+export const mergesFor = (scope: Scope, merges = MERGES, childrenReplace = 'Replace it and its children', treeReplace = 'Replace matching items, delete nothing') => {
+  const rename = (options: typeof merges, label: string) => options.map((m) => (m.value === 'OverrideExistingItem' ? { ...m, label, long: label } : m));
+  if (scope === 'ItemAndDescendants') return rename(merges, treeReplace);
   const options = merges.filter((m) => m.value !== 'OverrideExistingTree');
-  if (scope !== 'ItemAndChildren') return options;
-  return options.map((m) => (m.value === 'OverrideExistingItem' ? { ...m, label: childrenReplace, long: childrenReplace } : m));
+  return scope === 'ItemAndChildren' ? rename(options, childrenReplace) : options;
 };
 
 /** Changes the scope, moving a merge strategy the new scope doesn't offer to replacing the item (and its children). */

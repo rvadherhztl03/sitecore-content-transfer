@@ -58,7 +58,12 @@ describe('queue', () => {
       ['KeepExistingItem', "Keep what's there"],
     ]);
     expect(mergesFor('ItemAndChildren')[0].long).toBe('Replace it and its children');
-    expect(mergesFor('ItemAndDescendants')).toBe(MERGES);
+    // + Everything below overwrites every item it brings, so "this item only" would undersell it.
+    expect(labels('ItemAndDescendants')).toEqual([
+      ['OverrideExistingTree', 'Replace it and everything below'],
+      ['OverrideExistingItem', 'Replace matching items, delete nothing'],
+      ['KeepExistingItem', "Keep what's there"],
+    ]);
   });
 
   it('mergesFor names the + Children replace option as given', () => {
