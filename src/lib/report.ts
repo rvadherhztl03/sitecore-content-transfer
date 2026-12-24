@@ -44,7 +44,7 @@ ol.log { list-style: none; padding: 12px 16px; margin: 8px 0; background: #14141
 `;
 
 const STATUS: Record<StepStatus, string> = { pending: 'Not started', running: 'Running', done: 'Done', fail: 'Failed' };
-const ON_TARGET = { new: 'Missing', same: 'Already there', other: 'Different item here' } as const;
+const ON_TARGET = { new: 'Missing', same: 'Already there', changed: 'Older there', other: 'Different item here' } as const;
 
 // The item's status on the target, most serious first: the same words as the Review step's On <target> column.
 function statusOf(p: Extract<Preflight, { status: 'done' }>, itemPath: string, source: Env): string {
