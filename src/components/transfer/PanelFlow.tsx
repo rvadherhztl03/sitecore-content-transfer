@@ -220,6 +220,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     setWithBackup(backup.length > 0);
     setRestoring(false);
     setWithPublish(publishOn);
+    // Runs after withHistory's own onBackup (in `cb`), which keeps the backup's name and checksum for Restore from backup.
     const onBackup = (blob: Blob) => {
       const pkg = { blob, name: backupName(target.name) };
       setBackupZip(pkg);
@@ -231,7 +232,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     void runner.start(
       { labels, source, targets: [target] },
       withHistory(client, record, (cb, signal) =>
-        runTransfer(client, { source, targets: [{ env: target, backup }], database: DATABASE, dataTrees, publish: publishOn }, { ...cb, onBackup }, signal),
+        runTransfer(client, { source, targets: [{ env: target, backup }], database: DATABASE, dataTrees, publish: publishOn }, { ...cb, onBackup: (zip, env) => { cb.onBackup?.(zip, env); onBackup(zip); } }, signal),
       ),
     );
   };

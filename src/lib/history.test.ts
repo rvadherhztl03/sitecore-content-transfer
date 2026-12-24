@@ -274,4 +274,26 @@ describe('withHistory', () => {
     expect(e).toEqual({ ...e, kind: 'install', target: 'QA', itemCount: 2 });
     expect(e).not.toHaveProperty('source');
   });
+
+  it("records each target's backup by name and SHA-256, also in a failed run, and leaves it out with no backup", async () => {
+    const store = historyStore('ctx-qa', 'ctx-prod');
+    const { client } = fakeClient({ [GQL]: historyReply(store), 'host.user': () => ({ data: USER }) });
+    const { cb } = callbacks();
+    cb.onBackup = vi.fn();
+    const zip = new Blob(['aa']);
+    // QA is backed up and imports; Prod isn't backed up, then imports and fails.
+    const run = async (c: RunCallbacks) => {
+      c.onBackup?.(zip, QA);
+      for (let i = 0; i <= 5; i++) c.onStepChange(i, 'running');
+      return false;
+    };
+    expect(await withHistory(client, record, run)(cb, new AbortController().signal)).toBe(false);
+    await vi.waitFor(() => expect(entriesIn(store, 'ctx-prod')).toHaveLength(1));
+    // The run's own onBackup still gets the zip.
+    expect(cb.onBackup).toHaveBeenCalledWith(zip, QA);
+    const [qa] = entriesIn(store, 'ctx-qa');
+    expect(qa.result).toBe('fail');
+    expect(qa.backup).toEqual({ name: expect.stringMatching(/^backup-QA-\d{4}-\d\d-\d\d-\d{4}\.zip$/), sha256: '961b6dd3ede3cb8ecbaacbd68de040cd78eb2ed5889130cceb4c49268ea4d506' });
+    expect(entriesIn(store, 'ctx-prod')[0]).not.toHaveProperty('backup');
+  });
 });
