@@ -167,6 +167,42 @@ describe('HistoryView', () => {
     });
   });
 
+  describe('Restore from backup', () => {
+    // sha256 of "aa".
+    const BACKUP = { name: 'backup-Acme · QA-2026-11-19-1432.zip', sha256: '961b6dd3ede3cb8ecbaacbd68de040cd78eb2ed5889130cceb4c49268ea4d506' };
+    const open = async () => {
+      const store = historyStore('ctx-qa');
+      const { client } = fakeClient({ [GQL]: historyReply(store) });
+      await addEntry(client, QA, OLDER);
+      await addEntry(client, QA, { ...NEWER, backup: BACKUP });
+      const onRestore = vi.fn();
+      setup(historyReply(store), { onRestore });
+      await runs();
+      return onRestore;
+    };
+    const pickFile = (file: File) => fireEvent.change(screen.getByLabelText('Backup file'), { target: { files: [file] } });
+
+    it('is offered only on a run that recorded its backup, naming the file', async () => {
+      await open();
+      expect(screen.getAllByRole('button', { name: 'Restore from backup…' })).toHaveLength(1);
+      expect(screen.getByText(new RegExp(`Needs the backup downloaded after this run, ${BACKUP.name}.*every language`))).toBeInTheDocument();
+    });
+
+    it("refuses a file that isn't the backup, and changes nothing", async () => {
+      const onRestore = await open();
+      pickFile(new File(['other'], BACKUP.name));
+      expect(await screen.findByText(`That isn't the backup taken before this run (expected ${BACKUP.name}). Nothing was changed.`)).toBeInTheDocument();
+      expect(onRestore).not.toHaveBeenCalled();
+    });
+
+    it('opens the restore with the matching file and this environment', async () => {
+      const onRestore = await open();
+      const file = new File(['aa'], 'renamed.zip');
+      pickFile(file);
+      await waitFor(() => expect(onRestore).toHaveBeenCalledWith(file, QA.id));
+    });
+  });
+
   it('opens on the given environment and reports the one shown', async () => {
     const onEnvChange = vi.fn();
     setup(historyReply(await seeded()), { initialEnvId: DEV.id, onEnvChange });

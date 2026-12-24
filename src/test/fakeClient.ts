@@ -46,7 +46,7 @@ export const preflightReply = (find: (contextId: string, path: string) => Found 
 export const isPreflight = (p: any) => typeof p?.body?.query === 'string' && /^query (Preflight|Drift)\b/.test(p.body.query);
 
 /** `template` is the item's template ID. */
-export type RelatedFake = { id: string; path: string; name?: string; fields?: Record<string, string>; renderings?: string; final?: string; template?: string };
+export type RelatedFake = { id: string; path: string; name?: string; fields?: Record<string, string>; renderings?: string; final?: string; template?: string; updated?: string };
 
 /** Whether a GraphQL call is one of the related-content scan's or the template and rendering check's queries (src/lib/related.ts). */
 export const isRelated = (p: any) => typeof p?.body?.query === 'string' && /^query (Related|Definitions)/.test(p.body.query);
@@ -72,7 +72,7 @@ export const relatedReply = (items: Record<string, RelatedFake[]>) => (p: any): 
             f: it.final === undefined ? null : { value: it.final },
             template: it.template === undefined ? null : { templateId: it.template },
           }
-        : { itemId: it.id, path: it.path, name: it.name ?? it.path.split('/').pop() };
+        : { itemId: it.id, path: it.path, name: it.name ?? it.path.split('/').pop(), u: it.updated === undefined ? null : { value: it.updated } };
   }
   return { data: { data } };
 };

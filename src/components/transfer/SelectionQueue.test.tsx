@@ -31,7 +31,7 @@ describe('SelectionQueue', () => {
     const scope = screen.getByRole('radiogroup', { name: 'Include for /sitecore/content/Acme/Home' });
     expect(within(scope).getByRole('radio', { name: '+ Everything below' })).toBeChecked();
     expect(screen.getByText('If it exists')).toBeInTheDocument();
-    expect(screen.getByLabelText('If /sitecore/content/Acme/Home exists')).toHaveTextContent('Replace it and everything below');
+    expect(screen.getByLabelText('If /sitecore/content/Acme/Home exists')).toHaveTextContent('Replace matching items, delete nothing');
   });
 
   it('in language mode, keeps each row\'s scope but has no "If it exists" choice', () => {
@@ -160,8 +160,8 @@ describe('SelectionQueue', () => {
     await vi.waitFor(() =>
       expect(onChange).toHaveBeenCalledWith([
         { itemPath: '/sitecore/templates/Project', scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingItem' },
-        newTree('/sitecore/content/Acme'),
-        newTree('/sitecore/media library/Acme'),
+        { itemPath: '/sitecore/content/Acme', scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
+        { itemPath: '/sitecore/media library/Acme', scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
       ]),
     );
     expect(await screen.findByRole('status')).toHaveTextContent(

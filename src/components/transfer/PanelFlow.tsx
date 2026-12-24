@@ -141,7 +141,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const [sourceId, setSourceId] = useState<string>();
   const [targetId, setTargetId] = useState<string>();
   const [scope, setScope] = useState<Scope>('ItemAndDescendants');
-  const [merge, setMerge] = useState<MergeStrategy>('OverrideExistingTree');
+  const [merge, setMerge] = useState<MergeStrategy>('OverrideExistingItem');
   // Set while reviewing or running: the page as it was when Send was pressed.
   const [held, setHeld] = useState<Page>();
   // Items the review's pre-flight notes added (missing parents, related content), sent along with the page.
@@ -171,7 +171,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const routeOk = !!source && !!target;
   const page = held ?? (pagePath ? { name: pageName, path: pagePath } : undefined);
   const prodChecked = !!target && prodFor === target.id;
-  const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages');
+  const merges = mergesFor(scope, PANEL_MERGES, 'Replace it and its child pages', 'Replace matching pages, delete nothing');
   const dataTrees: DataTree[] = held ? [...extra, { itemPath: held.path, scope, mergeStrategy: merge }] : [];
   // A target whose settings are still being read may turn out to be blocked or production: Start waits for them.
   const confirmed = !!held && routeOk && target.settings !== 'loading' && !(needsTypedConfirm(target, dataTrees) && !prodChecked);
@@ -220,6 +220,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     setWithBackup(backup.length > 0);
     setRestoring(false);
     setWithPublish(publishOn);
+    // Runs after withHistory's own onBackup (in `cb`), which keeps the backup's name and checksum for Restore from backup.
     const onBackup = (blob: Blob) => {
       const pkg = { blob, name: backupName(target.name) };
       setBackupZip(pkg);
@@ -231,7 +232,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
     void runner.start(
       { labels, source, targets: [target] },
       withHistory(client, record, (cb, signal) =>
-        runTransfer(client, { source, targets: [{ env: target, backup }], database: DATABASE, dataTrees, publish: publishOn }, { ...cb, onBackup }, signal),
+        runTransfer(client, { source, targets: [{ env: target, backup }], database: DATABASE, dataTrees, publish: publishOn }, { ...cb, onBackup: (zip, env) => { cb.onBackup?.(zip, env); onBackup(zip); } }, signal),
       ),
     );
   };
@@ -357,7 +358,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
           }
           onAddRelated={
             preflight?.status === 'done' && preflight.related
-              ? () => setExtra(addRelated(dataTrees, preflight.related!).filter((t) => t.itemPath !== held.path))
+              ? (which) => setExtra(addRelated(dataTrees, preflight.related!, which).filter((t) => t.itemPath !== held.path))
               : undefined
           }
         />

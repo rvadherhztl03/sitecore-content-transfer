@@ -13,16 +13,17 @@ import { DATABASE, IMPORT_STEP, runImport, type DataTree, type MergeStrategy, ty
 import { mdiArrowRight } from '@mdi/js';
 import { useState } from 'react';
 
-type Props = { client: SdkClient; envs: Env[]; onHome(): void };
+/** `initial`: a package file and target to start with (Restore from backup in History); the usual checks still apply. */
+type Props = { client: SdkClient; envs: Env[]; onHome(): void; initial?: { file: File; targetId: string } };
 
 /** Install a .zip or .raif package into a chosen environment: one screen, then the run. Owns the package, the target and the run. */
-export function InstallFlow({ client, envs: granted, onHome }: Props) {
+export function InstallFlow({ client, envs: granted, onHome, initial }: Props) {
   // Each environment with its own settings (role, blocked as a target).
   const { envs, failed, retry } = useEnvSettings(client, granted);
   const [pkg, setPkg] = useState<LoadedPackage | null>(null);
   // Bumped to give ImportPanel a fresh, empty state; it owns what its file card shows.
   const [fresh, setFresh] = useState(0);
-  const [targetId, setTargetId] = useState<string>();
+  const [targetId, setTargetId] = useState(initial?.targetId);
   // The target id whose name was typed to confirm, cleared whenever the target changes.
   const [prodFor, setProdFor] = useState<string | null>(null);
   // `run` is null until Install package is clicked.
@@ -88,7 +89,8 @@ export function InstallFlow({ client, envs: granted, onHome }: Props) {
         <PageHeading title="Install a package" sub="Choose a package, check what's inside, and pick where it goes." />
         <div className="flex flex-wrap items-start gap-5">
           <div className="flex min-w-0 flex-[1.2_1_420px] flex-col">
-            <ImportPanel key={fresh} onPackage={setPkg} />
+            {/* The initial file only until a new install starts over. */}
+            <ImportPanel key={fresh} initialFile={fresh ? undefined : initial?.file} onPackage={setPkg} />
           </div>
           <div className="flex min-w-0 flex-[1_1_340px] flex-col gap-4">
             {/* The cards' fieldset has a flex-basis meant for a row; a plain wrapper keeps it from setting a height here. */}
