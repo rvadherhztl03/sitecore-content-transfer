@@ -109,8 +109,8 @@ async function route(from = DEV, to = QA, options: Parameters<typeof setup>[0] =
   return view;
 }
 // Opens the review and waits for its pre-flight check to finish, so Start runs with its result.
-// Types the target's name into its confirmation, which a production target, or "Replace it and everything below" (the
-// default), needs. toReview does it for a target that isn't production; production is left to each test.
+// Types the target's name into its confirmation, which a production target, or "Replace it and everything below",
+// needs. toReview does it for a target that isn't production; production is left to each test.
 const confirmWrite = (name: string) => {
   const box = screen.queryByRole('textbox', { name: `Type ${name} to confirm` });
   if (box) fireEvent.change(box, { target: { value: name } });
@@ -143,7 +143,7 @@ describe('PanelFlow', () => {
       expect(screen.getByText(HOME)).toBeInTheDocument();
       expect(screen.getByLabelText('To')).toHaveTextContent('Choose an environment');
       expect(screen.getByLabelText('Include')).toHaveTextContent('This page + all subpages');
-      expect(screen.getByLabelText('If it already exists on the target')).toHaveTextContent('Replace it and everything below');
+      expect(screen.getByLabelText('If it already exists on the target')).toHaveTextContent('Replace this page only');
       expect(send()).toHaveAccessibleName('Send to target');
       expect(send()).toBeDisabled();
       expect(screen.getByText("You'll confirm before anything is written.")).toBeInTheDocument();
@@ -230,8 +230,8 @@ describe('PanelFlow', () => {
       expect(within(review).getByText(QA)).toBeInTheDocument();
       expect(within(review).getByText(HOME)).toBeInTheDocument();
       expect(within(review).getByText('This page + all subpages')).toBeInTheDocument();
-      expect(within(review).getByText('Replace it and everything below')).toBeInTheDocument();
-      expect(screen.getByRole('note')).toHaveTextContent('1 item replaces everything below it on Acme · QA.');
+      expect(within(review).getByText('Replace this page only')).toBeInTheDocument();
+      expect(screen.queryByRole('note')).not.toBeInTheDocument();
       expect(screen.getByText(/You can cancel until the import into Acme · QA starts/)).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Start' })).toBeEnabled();
       expect(screen.queryByLabelText('From')).not.toBeInTheDocument();
@@ -318,20 +318,21 @@ describe('PanelFlow', () => {
       expect(created).toEqual([{ languageCode: 'fr', regionCode: 'FR' }]);
     });
 
-    it('a non-production target asks for its name only when the page replaces everything below', async () => {
+    it('a non-production target asks for its name only when the page replaces everything below, which is not the default', async () => {
       await route();
       fireEvent.click(send());
       const start = () => screen.getByRole('button', { name: 'Start' });
+      expect(screen.queryByRole('textbox', { name: /to confirm$/ })).not.toBeInTheDocument();
+      expect(start()).toBeEnabled();
+      click('Back');
+      pick('If it already exists on Acme · QA', 'Replace it and everything below');
+      fireEvent.click(send());
+      expect(screen.getByRole('note')).toHaveTextContent('1 item replaces everything below it on Acme · QA.');
       expect(screen.getByText('"Replace it and everything below" deletes items on Acme · QA that the source doesn\'t have.')).toBeInTheDocument();
       expect(start()).toBeDisabled();
       fireEvent.change(screen.getByRole('textbox', { name: 'Type Acme · QA to confirm' }), { target: { value: 'Acme · Q' } });
       expect(start()).toBeDisabled();
       confirmWrite(QA);
-      expect(start()).toBeEnabled();
-      click('Back');
-      pick('If it already exists on Acme · QA', 'Replace this page only');
-      fireEvent.click(send());
-      expect(screen.queryByRole('textbox', { name: /to confirm$/ })).not.toBeInTheDocument();
       expect(start()).toBeEnabled();
     });
   });
@@ -425,7 +426,7 @@ describe('PanelFlow', () => {
       await screen.findByRole('heading', { name: 'Transfer complete' });
       expect(ofKey(calls, 'createContentTransfer')[0].params.body.configuration.dataTrees).toEqual([
         { itemPath: ACME, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
-        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
+        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingItem' },
       ]);
     });
 
@@ -442,7 +443,7 @@ describe('PanelFlow', () => {
       await screen.findByRole('heading', { name: 'Transfer complete' });
       expect(ofKey(calls, 'createContentTransfer')[0].params.body.configuration.dataTrees).toEqual([
         { itemPath: SHARED, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
-        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
+        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingItem' },
       ]);
     });
 
@@ -520,7 +521,7 @@ describe('PanelFlow', () => {
       expect(create).toHaveLength(1);
       expect(create[0].params.query.sitecoreContextId).toBe(`ctx-${DEV}`);
       expect(create[0].params.body.configuration.dataTrees).toEqual([
-        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
+        { itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingItem' },
       ]);
       expect(ofKey(calls, 'saveChunk').map((c) => c.params.query.sitecoreContextId)).toEqual([`ctx-${QA}`, `ctx-${QA}`]);
       expect(ofKey(calls, 'consumeFile')[0].params.query).toMatchObject({ databaseName: 'master', sitecoreContextId: `ctx-${QA}` });
@@ -538,7 +539,7 @@ describe('PanelFlow', () => {
         by: 'Jane Doe',
         source: DEV,
         target: QA,
-        items: [{ itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' }],
+        items: [{ itemPath: HOME, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingItem' }],
         result: 'success',
         itemCount: 3,
       });

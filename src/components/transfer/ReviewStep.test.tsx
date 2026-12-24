@@ -4,6 +4,7 @@ import { PublishChoice, ReviewStep, TypedConfirm, needsProdConfirm, needsTypedCo
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import { languageDiff } from '@/lib/language';
+import { newTree } from '@/lib/queue';
 import type { ItemCheck } from '@/lib/preflight';
 import type { Env } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
@@ -52,6 +53,12 @@ describe('needsTypedConfirm', () => {
     expect(needsTypedConfirm(QA, [HERO])).toBe(false);
     expect(needsTypedConfirm(QA, [HERO, HOME])).toBe(true);
     expect(needsTypedConfirm(undefined, [HOME])).toBe(false);
+  });
+
+  it('is false for a freshly added row on a non-production target, which deletes nothing', () => {
+    const added = newTree('/sitecore/content/Acme/Home');
+    expect(needsTypedConfirm(QA, [added])).toBe(false);
+    expect(needsTypedConfirm(PROD, [added])).toBe(true);
   });
 
   it('follows a configured role over the name', () => {

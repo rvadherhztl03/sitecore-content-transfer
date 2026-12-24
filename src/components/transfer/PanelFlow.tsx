@@ -141,7 +141,7 @@ export function PanelFlow({ client, pageName, pagePath }: Props) {
   const [sourceId, setSourceId] = useState<string>();
   const [targetId, setTargetId] = useState<string>();
   const [scope, setScope] = useState<Scope>('ItemAndDescendants');
-  const [merge, setMerge] = useState<MergeStrategy>('OverrideExistingTree');
+  const [merge, setMerge] = useState<MergeStrategy>('OverrideExistingItem');
   // Set while reviewing or running: the page as it was when Send was pressed.
   const [held, setHeld] = useState<Page>();
   // Items the review's pre-flight notes added (missing parents, related content), sent along with the page.

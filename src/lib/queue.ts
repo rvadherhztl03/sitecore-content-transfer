@@ -45,10 +45,11 @@ export const isTree = (v: unknown): v is DataTree => {
   return typeof t?.itemPath === 'string' && typeof t.scope === 'string' && typeof t.mergeStrategy === 'string';
 };
 
+// Overwrites matching items but never deletes: deleting (and typing the target's name) is chosen per row.
 export const newTree = (itemPath: string): DataTree => ({
   itemPath,
   scope: 'ItemAndDescendants',
-  mergeStrategy: 'OverrideExistingTree',
+  mergeStrategy: 'OverrideExistingItem',
 });
 
 const key = (path: string) => path.replace(/\/+$/, '');
