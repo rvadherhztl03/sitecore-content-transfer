@@ -142,7 +142,8 @@ export async function call<T = any>(
   return { data, response };
 }
 
-export type TreeNode = { id: string; name: string; path: string; hasChildren: boolean };
+/** `displayName`: what authors see in the content tree; the item name when it has none. */
+export type TreeNode = { id: string; name: string; displayName: string; path: string; hasChildren: boolean };
 
 // `key`: xmc.live.graphql queries Experience Edge instead (with the env's live context as `contextId`).
 export async function graphql(
@@ -158,13 +159,13 @@ export async function graphql(
   return data?.data;
 }
 
-const CHILDREN_QUERY = `query GetItemChildren($path: String!) {
+// Children per page of the content tree.
+export const TREE_PAGE = 1000;
+const CHILDREN_QUERY = `query GetItemChildren($path: String!, $first: Int!, $after: String) {
   item(where: { path: $path, database: "master" }) {
-    itemId
-    name
-    path
-    children(first: 1000) {
-      nodes { itemId name path children(first: 1) { nodes { itemId } } }
+    children(first: $first, after: $after) {
+      nodes { itemId name displayName path children(first: 1) { nodes { itemId } } }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }`;
@@ -173,15 +174,47 @@ const ITEM_ID_QUERY = `query GetItemId($path: String!) {
   item(where: { path: $path, database: "master" }) { itemId }
 }`;
 
-export async function fetchChildren(client: SdkClient, env: Env, path: string): Promise<TreeNode[]> {
-  const data = await graphql(client, env, CHILDREN_QUERY, { path });
-  const nodes: any[] = data?.item?.children?.nodes ?? [];
-  return nodes.map((n) => ({
-    id: n.itemId,
-    name: n.name,
-    path: n.path,
-    hasChildren: (n.children?.nodes?.length ?? 0) > 0,
-  }));
+/** One page of an item's children; `next` is the cursor for the page after it, `null` on the last page. */
+export async function fetchChildren(
+  client: SdkClient,
+  env: Env,
+  path: string,
+  after: string | null = null,
+): Promise<{ nodes: TreeNode[]; next: string | null }> {
+  const children = (await graphql(client, env, CHILDREN_QUERY, { path, first: TREE_PAGE, after }))?.item?.children;
+  const nodes: any[] = children?.nodes ?? [];
+  // A cursor that doesn't move on ends the paging rather than offering the same page again.
+  const end = children?.pageInfo?.hasNextPage ? (children.pageInfo.endCursor ?? null) : null;
+  return {
+    nodes: nodes.map((n) => ({
+      id: n.itemId,
+      name: n.name,
+      displayName: n.displayName || n.name,
+      path: n.path,
+      hasChildren: (n.children?.nodes?.length ?? 0) > 0,
+    })),
+    next: end && end !== after ? end : null,
+  };
+}
+
+export type SiteRoot = { label: string; path: string };
+
+/**
+ * Each site's root item, from the Sites API: SitecoreAI keeps a site at /sitecore/content/<collection>/<site>.
+ * Sites without a name or a known collection are left out.
+ */
+export async function fetchSiteRoots(client: SdkClient, env: Env): Promise<SiteRoot[]> {
+  const [sites, collections] = await Promise.all([
+    call<any[]>(client, env, 'query', 'xmc.sites.listSites', {}),
+    call<any[]>(client, env, 'query', 'xmc.sites.listCollections', {}),
+  ]);
+  const byId = new Map((Array.isArray(collections.data) ? collections.data : []).map((c) => [c.id, c]));
+  const roots = (Array.isArray(sites.data) ? sites.data : []).flatMap((s) => {
+    const c = byId.get(s.collectionId);
+    return s.name && c?.name ? [{ label: s.displayName || s.name, path: `/sitecore/content/${c.name}/${s.name}`, collection: c.displayName || c.name }] : [];
+  });
+  // Same site label in two collections: add the collection so the picker can tell them apart.
+  return roots.map(({ collection, ...r }) => (roots.filter((o) => o.label === r.label).length > 1 ? { ...r, label: `${r.label} (${collection})` } : r));
 }
 
 export async function fetchItemId(client: SdkClient, env: Env, path: string): Promise<string | null> {
