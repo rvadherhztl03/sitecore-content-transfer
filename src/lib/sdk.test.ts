@@ -254,8 +254,8 @@ describe('fetchChildren', () => {
     expect((await fetchChildren(client, DEV, '/x')).next).toBe('c1');
     expect((await fetchChildren(client, DEV, '/x', 'c1')).next).toBeNull();
     expect(calls.map((c) => c.params.body.variables)).toEqual([
-      { path: '/x', first: 1000, after: null },
-      { path: '/x', first: 1000, after: 'c1' },
+      { path: '/x', after: null },
+      { path: '/x', after: 'c1' },
     ]);
   });
 

@@ -161,9 +161,10 @@ export async function graphql(
 
 // Children per page of the content tree.
 export const TREE_PAGE = 1000;
-const CHILDREN_QUERY = `query GetItemChildren($path: String!, $first: Int!, $after: String) {
+// The page size goes in as a literal: the schema types `first` as PaginationAmount, not Int.
+const CHILDREN_QUERY = `query GetItemChildren($path: String!, $after: String) {
   item(where: { path: $path, database: "master" }) {
-    children(first: $first, after: $after) {
+    children(first: ${TREE_PAGE}, after: $after) {
       nodes { itemId name displayName path children(first: 1) { nodes { itemId } } }
       pageInfo { hasNextPage endCursor }
     }
@@ -181,7 +182,7 @@ export async function fetchChildren(
   path: string,
   after: string | null = null,
 ): Promise<{ nodes: TreeNode[]; next: string | null }> {
-  const children = (await graphql(client, env, CHILDREN_QUERY, { path, first: TREE_PAGE, after }))?.item?.children;
+  const children = (await graphql(client, env, CHILDREN_QUERY, { path, after }))?.item?.children;
   const nodes: any[] = children?.nodes ?? [];
   // A cursor that doesn't move on ends the paging rather than offering the same page again.
   const end = children?.pageInfo?.hasNextPage ? (children.pageInfo.endCursor ?? null) : null;
