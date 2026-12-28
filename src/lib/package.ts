@@ -31,7 +31,8 @@ export async function buildPackage(chunks: ChunkData[], items: PackageItem[]): P
   return new Blob([bytes as Uint8Array<ArrayBuffer>], { type: 'application/zip' });
 }
 
-const sha256 = async (data: Blob) =>
+/** Hex SHA-256 of `data`. */
+export const sha256 = async (data: Blob) =>
   Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await data.arrayBuffer())), (b) => b.toString(16).padStart(2, '0')).join('');
 
 const slices = (raif: Blob) =>

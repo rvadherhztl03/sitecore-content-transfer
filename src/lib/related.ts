@@ -8,8 +8,11 @@ export type RelatedItem = {
   name: string;
   /** The queued items that refer to it, in list order. */
   usedBy: string[];
-  /** `new`: the target lacks it; `same`: it has it; `other`: a different item sits at its path. */
-  onTarget: 'new' | 'same' | 'other';
+  /**
+   * `new`: the target lacks it; `same`: it has it; `changed`: it has it, last updated before the source's;
+   * `other`: a different item sits at its path.
+   */
+  onTarget: 'new' | 'same' | 'changed' | 'other';
 };
 
 // An item ID: braced or plain with dashes, or the 32-digit form rich text links (`_id=`) and media URLs (`/media/`) use.
@@ -34,7 +37,10 @@ export const item = (alias: string, by: 'path' | 'itemId', value: string, body: 
   `  ${alias}: item(where: { ${by}: ${JSON.stringify(value)}, database: "master"${language ? `, language: ${JSON.stringify(language)}` : ""} }) { ${body} }`;
 const FIELDS = 'itemId fields(excludeStandardFields: true) { nodes { value } } r: field(name: "__Renderings") { value } f: field(name: "__Final Renderings") { value }';
 
-type Found = { itemId: string; path: string; name: string };
+type Found = { itemId: string; path: string; name: string; u?: { value?: string } | null };
+// __Updated ("yyyyMMddTHHmmssZ", default language): the later date sorts last. Missing on either side counts as the same.
+const UPDATED = 'u: field(name: "__Updated") { value }';
+const older = (target?: string | null, source?: string | null) => !!target && !!source && target.slice(0, 15) < source.slice(0, 15);
 
 /**
  * Finds the content and media the queued items refer to in their fields and presentation (datasources, images, links)
@@ -65,7 +71,7 @@ export async function scanRelated(client: SdkClient, source: Env, target: Env, t
   const asked = [...refs.values()].sort((a, b) => (a.by === b.by ? 0 : a.by === 'itemId' ? -1 : 1));
   if (!asked.length) return [];
 
-  const resolved = (await graphql(client, source, `query RelatedItems {\n${asked.map((r, i) => item(`r${i}`, r.by, r.value, 'itemId path name')).join('\n')}\n}`, {})) ?? {};
+  const resolved = (await graphql(client, source, `query RelatedItems {\n${asked.map((r, i) => item(`r${i}`, r.by, r.value, `itemId path name ${UPDATED}`)).join('\n')}\n}`, {})) ?? {};
   // Content and media only, not what the list brings, once per path.
   const related = new Map<string, Found & { usedBy: Set<string> }>();
   asked.forEach((r, i) => {
@@ -78,11 +84,11 @@ export async function scanRelated(client: SdkClient, source: Env, target: Env, t
   const list = [...related.values()];
   if (!list.length) return [];
 
-  const there = (await graphql(client, target, `query RelatedOnTarget {\n${list.map((r, i) => item(`t${i}`, 'path', r.path, 'itemId')).join('\n')}\n}`, {})) ?? {};
+  const there = (await graphql(client, target, `query RelatedOnTarget {\n${list.map((r, i) => item(`t${i}`, 'path', r.path, `itemId ${UPDATED}`)).join('\n')}\n}`, {})) ?? {};
   return list.map((r, i) => {
     const id: string | undefined = there[`t${i}`]?.itemId;
     const order = trees.map((t) => t.itemPath).filter((p) => r.usedBy.has(p));
-    return { itemPath: r.path, name: r.name, usedBy: order, onTarget: !id ? 'new' : sameId(id, r.itemId) ? 'same' : 'other' };
+    return { itemPath: r.path, name: r.name, usedBy: order, onTarget: !id ? 'new' : !sameId(id, r.itemId) ? 'other' : older(there[`t${i}`]?.u?.value, r.u?.value) ? 'changed' : 'same' };
   });
 }
 
@@ -145,11 +151,14 @@ export async function scanDefinitions(client: SdkClient, source: Env, target: En
     .map((d) => ({ itemPath: d.path, name: d.name, kind: kindOf(d.path), usedBy: inOrder(d.usedBy), templateOf: inOrder(d.templateOf) }));
 }
 
-/** Adds the related items the target lacks, once each, as "This item" kept if it exists by then. */
-export function addRelated(trees: DataTree[], related: RelatedItem[]): DataTree[] {
+/**
+ * Adds the related items the target lacks, once each, as "This item" kept if it exists by then; with `changed`, those
+ * older on the target instead, as "This item" overwritten (that item only: nothing is deleted).
+ */
+export function addRelated(trees: DataTree[], related: RelatedItem[], which: 'new' | 'changed' = 'new'): DataTree[] {
   const queued = new Set(trees.map((t) => key(t.itemPath)));
   const added = related
-    .filter((r) => r.onTarget === 'new' && !queued.has(key(r.itemPath)))
-    .map((r): DataTree => ({ itemPath: r.itemPath, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' }));
+    .filter((r) => r.onTarget === which && !queued.has(key(r.itemPath)))
+    .map((r): DataTree => ({ itemPath: r.itemPath, scope: 'SingleItem', mergeStrategy: which === 'new' ? 'KeepExistingItem' : 'OverrideExistingItem' }));
   return [...trees, ...added];
 }

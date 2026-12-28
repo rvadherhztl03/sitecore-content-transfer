@@ -42,7 +42,7 @@ describe('queue', () => {
     expect(newTree('/a')).toEqual({
       itemPath: '/a',
       scope: 'ItemAndDescendants',
-      mergeStrategy: 'OverrideExistingTree',
+      mergeStrategy: 'OverrideExistingItem',
     });
   });
 
@@ -58,7 +58,12 @@ describe('queue', () => {
       ['KeepExistingItem', "Keep what's there"],
     ]);
     expect(mergesFor('ItemAndChildren')[0].long).toBe('Replace it and its children');
-    expect(mergesFor('ItemAndDescendants')).toBe(MERGES);
+    // + Everything below overwrites every item it brings, so "this item only" would undersell it.
+    expect(labels('ItemAndDescendants')).toEqual([
+      ['OverrideExistingTree', 'Replace it and everything below'],
+      ['OverrideExistingItem', 'Replace matching items, delete nothing'],
+      ['KeepExistingItem', "Keep what's there"],
+    ]);
   });
 
   it('mergesFor names the + Children replace option as given', () => {
@@ -141,7 +146,7 @@ describe('queue', () => {
   it('queueJson saves rows that parseQueueJson reads back as the same rows', () => {
     // One of every scope and merge it offers, so nothing is coerced on the way back.
     const rows: DataTree[] = [
-      newTree('/sitecore/content/Acme'),
+      { itemPath: '/sitecore/content/Acme', scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' },
       { itemPath: '/sitecore/content/Acme/Home', scope: 'ItemAndDescendants', mergeStrategy: 'KeepExistingItem' },
       { itemPath: '/sitecore/content/Acme/Home/About', scope: 'ItemAndChildren', mergeStrategy: 'OverrideExistingItem' },
       { itemPath: '/sitecore/content/Acme/Home/News', scope: 'ItemAndChildren', mergeStrategy: 'KeepExistingItem' },
@@ -154,6 +159,8 @@ describe('queue', () => {
 
   describe('parseQueueFile with a Sitecore CLI module file', () => {
     const load = (...includes: object[]) => parseQueueFile(moduleFile(...includes), 'Project.module.json');
+    // CreateUpdateAndDelete on ItemAndDescendants, the module defaults.
+    const tree = (itemPath: string): DataTree => ({ itemPath, scope: 'ItemAndDescendants', mergeStrategy: 'OverrideExistingTree' });
 
     it('reads a queue file as before, with no note', () => {
       expect(parseQueueFile('[{ "path": "/a" }]', 'queue.json')).toEqual({ trees: [newTree('/a')] });
@@ -163,7 +170,7 @@ describe('queue', () => {
 
     it('uses the documented defaults: ItemAndDescendants, CreateUpdateAndDelete, master', () => {
       const { trees, note } = load({ name: 'Content', path: '/sitecore/content/Acme' });
-      expect(trees).toEqual([newTree('/sitecore/content/Acme')]);
+      expect(trees).toEqual([tree('/sitecore/content/Acme')]);
       expect(note).toBe('Loaded 1 item from Project.module.json.');
     });
 
@@ -227,14 +234,14 @@ describe('queue', () => {
         { name: 'f' },
         null,
       );
-      expect(trees).toEqual([newTree('/a')]);
+      expect(trees).toEqual([tree('/a')]);
       expect(note).toBe('Loaded 1 item from Project.module.json. Skipped 6 (ignored, not in master or not valid).');
     });
 
     it('keeps a tree whose ignored rule it cannot leave out, naming the ignored paths', () => {
       const rules = [{ path: 'Sub', scope: 'Ignored' }];
       const { trees, note } = load({ name: 'a', path: '/a', rules }, { name: 'b', path: '/b', rules }, { name: 'c', path: '/c', rules: [] }, { name: 'd', path: '/d' });
-      expect(trees).toEqual(['/a', '/b', '/c', '/d'].map(newTree));
+      expect(trees).toEqual(['/a', '/b', '/c', '/d'].map(tree));
       expect(note).toBe(
         "Loaded 4 items from Project.module.json. Rules ignore /a/Sub, /b/Sub, but they are inside a tree that is added (the API can't leave part of a tree out): narrow the rows that bring them before you transfer.",
       );
@@ -253,7 +260,7 @@ describe('queue', () => {
       expect(trees).toEqual([
         // Only so /products has a parent: kept as it is on the target.
         { itemPath: '/sitecore/content/home', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
-        newTree('/sitecore/content/home/products'),
+        tree('/sitecore/content/home/products'),
       ]);
       expect(note).toBe(
         "Loaded 2 items from Project.module.json. Rules ignore /sitecore/content/home/products/legacy, but it is inside a tree that is added (the API can't leave part of a tree out): narrow the row that brings it before you transfer.",
@@ -266,7 +273,7 @@ describe('queue', () => {
         { name: 'b', path: '/b', allowedPushOperations: 'CreateAndUpdate', rules: [{ path: 'x', scope: 'SingleItem' }, { path: '*', scope: 'Ignored' }] },
       );
       expect(trees).toEqual([
-        newTree('/a'),
+        tree('/a'),
         { itemPath: '/a/Settings', scope: 'ItemAndChildren', mergeStrategy: 'KeepExistingItem' },
         { itemPath: '/b', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
         { itemPath: '/b/x', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
@@ -296,7 +303,7 @@ describe('queue', () => {
         { name: 'c', path: '/c' },
       );
       // /b is descendants only, so it isn't added as k's parent.
-      expect(trees).toEqual([{ itemPath: '/b/k', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }, newTree('/c')]);
+      expect(trees).toEqual([{ itemPath: '/b/k', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }, tree('/c')]);
       expect(note).toBe(
         'Loaded 2 items from Project.module.json. Skipped 4 rules (not valid, or an earlier rule matches first). 1 was descendants only, so it was added as + Everything below, which also brings the item itself.',
       );
@@ -314,7 +321,7 @@ describe('queue', () => {
     });
 
     it('lists a path once, and trims it', () => {
-      expect(load({ name: 'a', path: ' /a ' }, { name: 'b', path: '/a/' }).trees).toEqual([newTree('/a')]);
+      expect(load({ name: 'a', path: ' /a ' }, { name: 'b', path: '/a/' }).trees).toEqual([tree('/a')]);
     });
 
     it('refuses a module with nothing to load, saying why', () => {

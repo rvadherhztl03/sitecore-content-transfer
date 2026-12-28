@@ -178,4 +178,30 @@ describe('useRun', () => {
     expect(result.current.run).toBeNull();
     expect(result.current.running).toBe(false);
   });
+
+  it('asks before the tab closes only while a run is in progress, and stops asking when it ends or unmounts', async () => {
+    // True when a beforeunload listener asked to stay.
+    const unload = () => {
+      const e = new Event('beforeunload', { cancelable: true });
+      window.dispatchEvent(e);
+      return e.defaultPrevented;
+    };
+    const { result, unmount } = renderHook(() => useRun());
+    expect(unload()).toBe(false);
+    const job = pending();
+    act(() => {
+      void result.current.start({ labels: ['A'] }, job.exec);
+    });
+    expect(unload()).toBe(true);
+    await job.finish(true);
+    expect(unload()).toBe(false);
+
+    const next = pending();
+    act(() => {
+      void result.current.start({ labels: ['B'] }, next.exec);
+    });
+    expect(unload()).toBe(true);
+    unmount();
+    expect(unload()).toBe(false);
+  });
 });

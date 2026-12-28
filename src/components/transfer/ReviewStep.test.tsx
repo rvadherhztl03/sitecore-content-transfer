@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { PublishChoice, ReviewStep, TypedConfirm, needsProdConfirm, needsTypedConfirm } from '@/components/transfer/ReviewStep';
 import type { LanguagePlan } from '@/components/transfer/useLanguagePlan';
 import type { Preflight } from '@/components/transfer/usePreflight';
 import { languageDiff } from '@/lib/language';
+import { newTree } from '@/lib/queue';
 import type { ItemCheck } from '@/lib/preflight';
 import type { Env } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
@@ -52,6 +53,12 @@ describe('needsTypedConfirm', () => {
     expect(needsTypedConfirm(QA, [HERO])).toBe(false);
     expect(needsTypedConfirm(QA, [HERO, HOME])).toBe(true);
     expect(needsTypedConfirm(undefined, [HOME])).toBe(false);
+  });
+
+  it('is false for a freshly added row on a non-production target, which deletes nothing', () => {
+    const added = newTree('/sitecore/content/Acme/Home');
+    expect(needsTypedConfirm(QA, [added])).toBe(false);
+    expect(needsTypedConfirm(PROD, [added])).toBe(true);
   });
 
   it('follows a configured role over the name', () => {
@@ -307,6 +314,17 @@ describe('ReviewStep with several targets', () => {
     const route = screen.getByRole('region', { name: 'Route' });
     expect(within(route).getByText('Then to')).toBeInTheDocument();
     expect(screen.getAllByRole('note', { name: 'Not found on Acme · Development' })).toHaveLength(1);
+  });
+
+  it('offers to update a related item only when it is older on every target, since the list is shared', () => {
+    const rel = (onTarget: 'changed' | 'same' | 'new'): Preflight => ({ ...same(HERO.itemPath), related: [{ itemPath: '/sitecore/content/Acme/Data/Promo', name: 'Promo', usedBy: [HERO.itemPath], onTarget }] });
+    const onTreesChange = vi.fn();
+    setup({ targets: [QA, UAT], trees: [HERO], onTreesChange, preflights: { [QA.id]: rel('changed'), [UAT.id]: rel('same') } });
+    expect(screen.queryByRole('button', { name: /^Update 1 changed item/ })).not.toBeInTheDocument();
+    cleanup();
+    setup({ targets: [QA, UAT], trees: [HERO], onTreesChange, preflights: { [QA.id]: rel('changed'), [UAT.id]: rel('new') } });
+    fireEvent.click(screen.getByRole('button', { name: /^Update 1 changed item/ }));
+    expect(onTreesChange).toHaveBeenCalledWith([HERO, { itemPath: '/sitecore/content/Acme/Data/Promo', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }]);
   });
 
   it('asks to confirm each production target', () => {

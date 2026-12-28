@@ -127,7 +127,8 @@ type NotesProps = {
   writeConfirmed?: boolean;
   onAddParents?(): void;
   onRemoveNotFound?(): void;
-  onAddRelated?(): void;
+  /** `new` adds the related items the target lacks; `changed` updates those older there. */
+  onAddRelated?(which: 'new' | 'changed'): void;
   /**
    * A one-language copy, by its language's label: the languages note (given only that language) says Start waits for it,
    * a check that couldn't tell whether the target has it keeps Start off too, and a different item at a path is skipped
@@ -239,11 +240,12 @@ function Notes({
   const otherParents = found.filter((c) => c.otherParents.length);
   const otherHere = found.filter((c) => c.onTarget === 'other');
   const deleted = found.filter((c) => c.deleted.length);
-  // Related content: what the target lacks (or has as a different item) is listed; what it has is only counted.
+  // Related content: what the target lacks (or has as a different item), and what it has older, is listed; the rest is only counted.
   const related = preflight.related ?? [];
-  const absent = related.filter((r) => r.onTarget !== 'same');
+  const absent = related.filter((r) => r.onTarget === 'new' || r.onTarget === 'other');
   const addable = absent.filter((r) => r.onTarget === 'new').length;
-  const present = related.length - absent.length;
+  const outdated = related.filter((r) => r.onTarget === 'changed');
+  const present = related.length - absent.length - outdated.length;
   const scanFailed = preflight.relatedError;
   const definitions = preflight.definitions ?? [];
   const definitionsFailed = preflight.definitionsError;
@@ -262,6 +264,7 @@ function Notes({
     !otherHere.length &&
     !deleted.length &&
     !absent.length &&
+    !outdated.length &&
     !scanFailed &&
     !definitions.length &&
     !definitionsFailed &&
@@ -369,7 +372,7 @@ function Notes({
         <Note
           tone="warning"
           title={`Used by your items but not on ${target.name}`}
-          action={onAddRelated && addable > 0 && <Action label={`Add ${addable} missing ${addable === 1 ? 'item' : 'items'}`} onClick={onAddRelated} />}
+          action={onAddRelated && addable > 0 && <Action label={`Add ${addable} missing ${addable === 1 ? 'item' : 'items'}`} onClick={() => onAddRelated('new')} />}
         >
           <span>They aren&apos;t in the list either, so the items that use them may show gaps:</span>
           <ul className="flex flex-col gap-1">
@@ -382,6 +385,26 @@ function Notes({
             ))}
           </ul>
           {present > 0 && <span>{`${present} more ${present === 1 ? 'is' : 'are'} already on ${target.name} (not added; ${present === 1 ? 'it' : 'they'} may be older there).`}</span>}
+        </Note>
+      )}
+      {outdated.length > 0 && (
+        <Note
+          tone="warning"
+          title={`Older on ${target.name} than on ${source.name}`}
+          action={
+            onAddRelated && <Action label={`Update ${outdated.length} changed ${outdated.length === 1 ? 'item' : 'items'}`} onClick={() => onAddRelated('changed')} />
+          }
+        >
+          <span>{`${outdated.length} related ${outdated.length === 1 ? 'item' : 'items'} on ${target.name} ${outdated.length === 1 ? 'is' : 'are'} older than on ${source.name}, so the items that use them may show outdated content:`}</span>
+          <ul className="flex flex-col gap-1">
+            {outdated.map((r) => (
+              <li key={r.itemPath} className="break-words">
+                <span className="font-semibold">{r.name}</span> <span className={PATH}>{r.itemPath}</span>
+                {` · used by ${r.usedBy.map(nameOf).join(', ')}`}
+              </li>
+            ))}
+          </ul>
+          {onAddRelated && <span>They&apos;re added as This item, replacing that item only; nothing is deleted.</span>}
         </Note>
       )}
       {scanFailed && <Note tone="warning" title={`Couldn't scan for related content for ${target.name}: ${scanFailed.replace(/\.?$/, '.')} You can still start.`} />}

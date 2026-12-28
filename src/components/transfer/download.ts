@@ -18,3 +18,6 @@ export const localDate = (d = new Date()) => [d.getFullYear(), d.getMonth() + 1,
 
 /** The file name for a backup of `target` taken now: backup-<target>-YYYY-MM-DD-HHmm.zip. */
 export const backupName = (target: string, d = new Date()) => `backup-${target}-${localDate(d)}-${pad(d.getHours())}${pad(d.getMinutes())}.zip`;
+
+/** The file name for a run's activity log saved now: <kind>-log-<env>-YYYY-MM-DD-HHmm.txt. */
+export const logName = (kind: string, env: string, d = new Date()) => `${kind}-log-${env}-${localDate(d)}-${pad(d.getHours())}${pad(d.getMinutes())}.txt`;

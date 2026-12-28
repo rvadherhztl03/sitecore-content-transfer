@@ -227,6 +227,14 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
     const p = preflights?.[t.id];
     return p?.status === 'done' ? p : undefined;
   };
+  // The list is shared, so an item older here but not older on every other target (newer or unknown there, or not
+  // checked) is only counted: updating it for this target would overwrite it there too.
+  const relatedOf = (t: Env) =>
+    checksOf(t)?.related?.map((r) =>
+      r.onTarget === 'changed' && to.some((o) => o.id !== t.id && !['new', 'changed'].includes(checksOf(o)?.related?.find((x) => x.itemPath === r.itemPath)?.onTarget ?? ''))
+        ? { ...r, onTarget: 'same' as const }
+        : r,
+    );
   // The list is shared, so a fix found on one target changes what every target gets.
   const fix = (t: Env, f: typeof addMissingParents) => {
     const checks = checksOf(t)?.checks;
@@ -289,8 +297,8 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
       )}
 
       {to.map((t) => {
-        const related = checksOf(t)?.related;
-        const p = preflights?.[t.id];
+        const related = relatedOf(t);
+        const p = checksOf(t) ? { ...checksOf(t)!, related } : preflights?.[t.id];
         return (
           <PreflightNotes
             key={t.id}
@@ -305,7 +313,7 @@ export function ReviewStep({ mode, source, targets = [], database, trees, prodCh
             writeConfirmed={!needsProdConfirm(t) || prodChecked.includes(t.id)}
             onAddParents={fix(t, addMissingParents)}
             onRemoveNotFound={fix(t, removeNotFound)}
-            onAddRelated={related && onTreesChange ? () => onTreesChange(addRelated(trees, related)) : undefined}
+            onAddRelated={related && onTreesChange ? (which) => onTreesChange(addRelated(trees, related, which)) : undefined}
           />
         );
       })}

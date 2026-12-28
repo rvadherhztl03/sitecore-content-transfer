@@ -33,7 +33,7 @@ const withDefinitions = (extra: { definitions?: Definition[]; definitionsError?:
   ...extra,
 });
 
-function notes(preflight: Preflight | undefined, actions: { onAddParents?(): void; onRemoveNotFound?(): void; onAddRelated?(): void } = {}) {
+function notes(preflight: Preflight | undefined, actions: { onAddParents?(): void; onRemoveNotFound?(): void; onAddRelated?(which: 'new' | 'changed'): void } = {}) {
   return render(<PreflightNotes preflight={preflight} source={DEV} target={QA} {...actions} />);
 }
 
@@ -143,7 +143,19 @@ describe('PreflightNotes related content', () => {
     ]);
     expect(note).toHaveTextContent('1 more is already on Acme · QA (not added; it may be older there).');
     fireEvent.click(within(note).getByRole('button', { name: 'Add 1 missing item' }));
-    expect(onAddRelated).toHaveBeenCalledOnce();
+    expect(onAddRelated).toHaveBeenCalledExactlyOnceWith('new');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('lists the related items older on the target and updates them', () => {
+    const onAddRelated = vi.fn();
+    notes(withRelated({ related: [rel('/sitecore/content/Acme/Data/Promo', 'changed', [HOME, NEWS]), rel('/a', 'same')] }), { onAddRelated });
+    const note = screen.getByRole('note', { name: 'Older on Acme · QA than on Acme · Dev' });
+    expect(note).toHaveTextContent('1 related item on Acme · QA is older than on Acme · Dev, so the items that use them may show outdated content:');
+    expect(within(note).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Promo /sitecore/content/Acme/Data/Promo · used by Home, News']);
+    expect(screen.queryByRole('note', { name: NOTE })).not.toBeInTheDocument();
+    fireEvent.click(within(note).getByRole('button', { name: 'Update 1 changed item' }));
+    expect(onAddRelated).toHaveBeenCalledExactlyOnceWith('changed');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 

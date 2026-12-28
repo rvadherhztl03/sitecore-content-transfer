@@ -5,11 +5,12 @@ import { type PackageItem, type PackagePart, readPackage } from '@/lib/package';
 import { MERGES, SCOPES, labelOf, mergesFor } from '@/lib/queue';
 import type { Scope } from '@/lib/transfer';
 import { mdiFileOutline, mdiFileUploadOutline } from '@mdi/js';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 export type LoadedPackage = { fileName: string; size: number; items: PackageItem[]; parts: PackagePart[] };
 
-type Props = { disabled?: boolean; onPackage(pkg: LoadedPackage | null): void };
+/** `initialFile`: loaded once on mount, as if picked (Restore from backup in History). */
+type Props = { disabled?: boolean; initialFile?: File; onPackage(pkg: LoadedPackage | null): void };
 
 const formatBytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 ** 2 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 ** 2).toFixed(1)} MB`;
@@ -17,7 +18,7 @@ const formatBytes = (n: number) =>
 const TH = 'text-muted-foreground border-b px-4 py-2.5 text-left text-xs font-semibold tracking-wider uppercase';
 const TD = 'border-b px-4 py-3 align-top';
 
-export function ImportPanel({ disabled, onPackage }: Props) {
+export function ImportPanel({ disabled, initialFile, onPackage }: Props) {
   const [pkg, setPkg] = useState<LoadedPackage | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -42,6 +43,11 @@ export function ImportPanel({ disabled, onPackage }: Props) {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (initialFile) void load(initialFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on mount
+  }, []);
 
   const chunks = pkg?.parts.flatMap((p) => p.chunks) ?? [];
   const media = chunks.filter((c) => c.isMedia).length;

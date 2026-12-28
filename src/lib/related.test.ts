@@ -68,6 +68,30 @@ describe('scanRelated', () => {
     ]);
   });
 
+  it('marks the items older on the target as changed, by __Updated, and the rest as the same', async () => {
+    const source = SOURCE.map((i) => (i.id === HERO_ID ? { ...i, updated: '20261224T120000Z' } : i.id === 's' ? { ...i, updated: '20261201T000000Z' } : i));
+    const { related, calls } = await scan(
+      [row(HOME)],
+      [
+        { id: HERO_ID, path: '/sitecore/media library/Acme/Hero', updated: '20261220T080000Z' },
+        // Edited later on the target: not offered, so its own edit isn't overwritten.
+        { id: 's', path: '/sitecore/content/Acme/Data/Shared', updated: '20261210T000000Z' },
+        // No date on the target side: counted as the same.
+        { id: '12345678-0000-0000-0000-00000000000a', path: '/sitecore/content/Acme/Data/Banner' },
+      ],
+      source,
+    );
+    expect(related.map((r) => [r.name, r.onTarget])).toEqual([
+      ['Hero', 'changed'],
+      ['Promo', 'new'],
+      ['Banner', 'same'],
+      ['Shared', 'same'],
+    ]);
+    const lookups = calls.filter((c) => c.key === GQL) as any[];
+    expect(lookups[1].params.body.query).toContain('field(name: "__Updated")');
+    expect(lookups[2].params.body.query).toContain('field(name: "__Updated")');
+  });
+
   it('reads the source for fields and references, and only the target for presence', async () => {
     const { calls } = await scan([row(HOME)], []);
     const lookups = calls.filter((c) => c.key === GQL) as any[];
@@ -197,5 +221,13 @@ describe('addRelated', () => {
       ...trees,
       { itemPath: '/sitecore/media library/Acme/Hero', scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
     ]);
+  });
+
+  it('with changed, adds the items older on the target, once, as single items overwritten', () => {
+    const trees = [row(HOME), row('/sitecore/content/Acme/Data/Banner')];
+    const related = [r('/sitecore/media library/Acme/Hero', 'changed'), r('/sitecore/content/Acme/Data/Banner', 'changed'), r('/x', 'new'), r('/y', 'same')];
+    const once = addRelated(trees, related, 'changed');
+    expect(once).toEqual([...trees, { itemPath: '/sitecore/media library/Acme/Hero', scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' }]);
+    expect(addRelated(once, related, 'changed')).toEqual(once);
   });
 });

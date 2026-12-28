@@ -1,4 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { backupName } from '@/components/transfer/download';
+import { sha256 } from '@/lib/package';
 import { isTree } from '@/lib/queue';
 import { graphql, type Env, type SdkClient } from '@/lib/sdk';
 import type { DataTree, RunCallbacks, StepStatus } from '@/lib/transfer';
@@ -22,6 +24,8 @@ export type HistoryEntry = {
   result: 'success' | 'fail';
   tookMs?: number;
   itemCount?: number;
+  /** The backup taken of this target before the run: its file name and SHA-256, so Restore from backup can check the file. */
+  backup?: { name: string; sha256: string };
 };
 
 const MODULES = '/sitecore/system/Modules';
@@ -172,6 +176,8 @@ export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): E
     const status = new Map<number, StepStatus>();
     let itemCount = record.itemCount;
     let ok = false;
+    // Each target's backup, by env id, once hashed; a hash that fails just leaves the entry without one.
+    const backups = new Map<string, Promise<HistoryEntry['backup']>>();
     try {
       ok = await exec(
         {
@@ -183,6 +189,12 @@ export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): E
           onInfo: (info) => {
             itemCount = info.itemCount || undefined;
             cb.onInfo?.(info);
+          },
+          onBackup: (zip, env) => {
+            // ponytail: named in the same tick as the caller's download, so the names match unless a minute turns in between.
+            const name = backupName(env.name);
+            backups.set(env.id, sha256(zip).then((hash) => ({ name, sha256: hash }), () => undefined));
+            cb.onBackup?.(zip, env);
           },
         },
         signal,
@@ -206,8 +218,8 @@ export function withHistory(client: SdkClient, record: RunRecord, exec: Exec): E
       if (reached.length) {
         void currentUser(client).then((by) =>
           Promise.all(
-            reached.map(({ env, importAt }) =>
-              addEntry(client, env, { ...entry, by, target: env.name, result: ok || status.get(importAt + doneAt) === 'done' ? 'success' : 'fail' }).then(
+            reached.map(async ({ env, importAt }) =>
+              addEntry(client, env, { ...entry, by, backup: await backups.get(env.id), target: env.name, result: ok || status.get(importAt + doneAt) === 'done' ? 'success' : 'fail' }).then(
                 () => cb.onLog(`Saved this run to ${env.name}'s history.`, 'info'),
                 (e) => cb.onLog(`Couldn't record this run in ${env.name}'s history: ${message(e)}`, 'warning'),
               ),

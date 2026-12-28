@@ -908,9 +908,11 @@ describe('+ Children', () => {
   const withChildren = (names: string[], overrides: Record<string, Handler> = {}) => ({
     ...happyHandlers(overrides),
     [GQL]: (p: any): FakeReply => {
-      const { first, after } = p.body.variables;
+      const { after } = p.body.variables;
+      // The page size is a literal in the query (`first: N`).
+      const first = Number(/children\(first: (\d+)/.exec(p.body.query)?.[1] ?? names.length);
       const from = after ? Number(after) : 0;
-      const nodes = names.slice(from, from + (first ?? names.length)).map((name) => ({ path: `${HOME}/${name}` }));
+      const nodes = names.slice(from, from + first).map((name) => ({ path: `${HOME}/${name}` }));
       const pageInfo = { hasNextPage: from + nodes.length < names.length, endCursor: String(from + nodes.length) };
       return { data: { data: { item: { itemId: '{HOME}', children: { nodes, pageInfo } } } } };
     },
@@ -926,7 +928,7 @@ describe('+ Children', () => {
     expect(sent(calls)).toEqual([single(HOME), single(`${HOME}/About`), single(`${HOME}/News`)]);
     const lookup = calls.find((c) => c.key === GQL);
     expect(lookup.params.query.sitecoreContextId).toBe('ctx-dev');
-    expect(lookup.params.body.variables).toEqual({ path: HOME, first: CHILDREN_PAGE, after: null });
+    expect(lookup.params.body.variables).toEqual({ path: HOME, after: null });
     expect(r.logs).toContainEqual([`Including 2 children of ${HOME}.`, 'info']);
   });
 

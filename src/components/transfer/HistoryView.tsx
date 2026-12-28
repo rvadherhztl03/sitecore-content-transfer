@@ -6,25 +6,87 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { loadHistory, type HistoryEntry } from '@/lib/history';
 import { Icon } from '@/lib/icon';
+import { sha256 } from '@/lib/package';
 import { SCOPES, labelOf, mergesFor } from '@/lib/queue';
 import type { Env, SdkClient } from '@/lib/sdk';
 import { cn } from '@/lib/utils';
 import { mdiArrowRight, mdiChevronDown, mdiRefresh } from '@mdi/js';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 /**
  * `onOpen`: opens a transfer prefilled from a run (Run again, Send to another environment). `initialEnvId` and
- * `onEnvChange`: the environment shown, kept in the URL state.
+ * `onEnvChange`: the environment shown, kept in the URL state. `onRestore`: opens Install with a run's backup file, checked, and
+ * the environment shown as the target.
  */
-type Props = { client: SdkClient; envs: Env[]; onHome(): void; onOpen?(start: FlowStart): void; initialEnvId?: string; onEnvChange?(id: string): void };
+type Props = {
+  client: SdkClient;
+  envs: Env[];
+  onHome(): void;
+  onOpen?(start: FlowStart): void;
+  onRestore?(file: File, targetId: string): void;
+  initialEnvId?: string;
+  onEnvChange?(id: string): void;
+};
 type State = { entries: HistoryEntry[]; loading: boolean; error: string | null };
 
 const PILL = 'inline-flex shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold';
 
-function Entry({ entry, onAgain, onElsewhere }: { entry: HistoryEntry; onAgain?(): void; onElsewhere?(): void }) {
+/** Restore from backup: takes the backup file downloaded before the run, and only that file (checked by its SHA-256). */
+function RestoreBackup({ backup, onRestore }: { backup: NonNullable<HistoryEntry['backup']>; onRestore(file: File): void }) {
+  const [error, setError] = useState<string>();
+  const inputRef = useRef<HTMLInputElement>(null);
+  // Hashing a big zip takes a while: once the user has left this entry, a late answer neither opens Install nor shows an error.
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => void (alive.current = false);
+  }, []);
+  const check = async (file: File | undefined) => {
+    if (!file) return;
+    setError(undefined);
+    const match = (await sha256(file)) === backup.sha256;
+    if (!alive.current) return;
+    if (match) onRestore(file);
+    else setError(`That isn't the backup taken before this run (expected ${backup.name}). Nothing was changed.`);
+  };
+  return (
+    <>
+      <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={() => inputRef.current?.click()}>
+        Restore from backup…
+      </Button>
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".zip"
+        aria-label="Backup file"
+        className="sr-only"
+        tabIndex={-1}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          void check(file);
+        }}
+      />
+      <p className="text-muted-foreground w-full text-xs break-words">
+        {`Needs the backup downloaded after this run, ${backup.name}. It puts back every item in it as it was before the run, in every language, so later edits to them are lost.`}
+      </p>
+      {error && (
+        <Alert variant="danger" className="w-full">
+          <AlertDescription className="break-words">{error}</AlertDescription>
+        </Alert>
+      )}
+    </>
+  );
+}
+
+type EntryProps = { entry: HistoryEntry; onAgain?(): void; onElsewhere?(): void; onRestore?(file: File): void };
+
+function Entry({ entry, onAgain, onElsewhere, onRestore }: EntryProps) {
   const count = entry.itemCount ?? (entry.items.length || undefined);
   const ok = entry.result === 'success';
   const language = entry.kind === 'language';
+  // Only a run that backed this target up first (recorded since Restore from backup) can be undone from here.
+  const restorable = !!onRestore && !!entry.backup && entry.kind !== 'install';
   const result = language ? (ok ? 'Language copied' : 'Copy failed') : `${entry.kind === 'install' ? 'Install' : 'Transfer'} ${ok ? 'complete' : 'failed'}`;
   return (
     <li>
@@ -62,14 +124,19 @@ function Entry({ entry, onAgain, onElsewhere }: { entry: HistoryEntry; onAgain?(
         ) : (
           <p className="text-muted-foreground px-5 pt-1 pb-4 text-sm">The package had no item list.</p>
         )}
-        {onAgain && onElsewhere && (
+        {((onAgain && onElsewhere) || restorable) && (
           <div className="flex flex-wrap gap-2 px-5 pb-4">
-            <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onAgain}>
-              Run again
-            </Button>
-            <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onElsewhere}>
-              Send to another environment
-            </Button>
+            {onAgain && onElsewhere && (
+              <>
+                <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onAgain}>
+                  Run again
+                </Button>
+                <Button type="button" variant="outline" size="sm" className="pointer-coarse:h-11" onClick={onElsewhere}>
+                  Send to another environment
+                </Button>
+              </>
+            )}
+            {restorable && <RestoreBackup backup={entry.backup!} onRestore={onRestore!} />}
           </div>
         )}
       </details>
@@ -78,7 +145,7 @@ function Entry({ entry, onAgain, onElsewhere }: { entry: HistoryEntry; onAgain?(
 }
 
 /** What was moved into each environment: pick one, and its recorded runs are listed newest first. */
-export function HistoryView({ client, envs, onHome, onOpen, initialEnvId, onEnvChange }: Props) {
+export function HistoryView({ client, envs, onHome, onOpen, onRestore, initialEnvId, onEnvChange }: Props) {
   const [envId, setEnvId] = useState(envs.some((e) => e.id === initialEnvId) ? initialEnvId : envs[0]?.id);
   useEffect(() => {
     if (envId) onEnvChange?.(envId);
@@ -158,7 +225,7 @@ export function HistoryView({ client, envs, onHome, onOpen, initialEnvId, onEnvC
               ) : (
                 <ul aria-label={`Runs into ${env.name}`} className="m-0 list-none divide-y p-0">
                   {entries.map((e) => (
-                    <Entry key={e.id} entry={e} {...opener(e)} />
+                    <Entry key={e.id} entry={e} {...opener(e)} onRestore={onRestore && env && ((file) => onRestore(file, env.id))} />
                   ))}
                 </ul>
               )}

@@ -33,7 +33,12 @@ function handlers(overrides: Record<string, Handler> = {}, history: HistoryStore
 }
 
 /** `settings`: each environment's settings JSON, by context ID, or 'fail' when they can't be read. */
-function setup({ envs = [DEV, QA, PROD], overrides = {}, settings = {} }: { envs?: Env[]; overrides?: Record<string, Handler>; settings?: Record<string, string> } = {}) {
+function setup({
+  envs = [DEV, QA, PROD],
+  overrides = {},
+  settings = {},
+  initial,
+}: { envs?: Env[]; overrides?: Record<string, Handler>; settings?: Record<string, string>; initial?: { file: File; targetId: string } } = {}) {
   const history = historyStore('ctx-dev', 'ctx-qa', 'ctx-prod');
   for (const [ctx, value] of Object.entries(settings)) history[ctx][SETTINGS_PATH] = { id: `${ctx}-settings`, name: 'Settings', value };
   const base = handlers(overrides, history);
@@ -44,7 +49,7 @@ function setup({ envs = [DEV, QA, PROD], overrides = {}, settings = {} }: { envs
       isSettings(p) ? (settings[p.query.sitecoreContextId] === 'fail' ? { status: 500 } : settingsReply(history[p.query.sitecoreContextId])(p)) : gql(p),
   });
   const onHome = vi.fn();
-  const view = render(<InstallFlow client={client} envs={envs} onHome={onHome} />);
+  const view = render(<InstallFlow client={client} envs={envs} onHome={onHome} initial={initial} />);
   return { client, calls, onHome, history, ...view };
 }
 
@@ -131,6 +136,15 @@ describe('InstallFlow', () => {
     fireEvent.change(screen.getByLabelText('Package file'), { target: { files: [await zipFile('r.zip')] } });
     expect(install()).toBeDisabled();
     await screen.findByText('r.zip');
+    expect(install()).toBeEnabled();
+  });
+
+  it('opens with an initial file and target (Restore from backup), and a production target still needs its name', async () => {
+    setup({ envs: [DEV, PROD], initial: { file: await zipFile('backup.zip'), targetId: PROD.id } });
+    await screen.findByText('backup.zip');
+    expect(target(PROD)).toBeChecked();
+    expect(install()).toBeDisabled();
+    confirmProd();
     expect(install()).toBeEnabled();
   });
 

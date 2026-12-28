@@ -18,6 +18,8 @@ export function App({ client }: { client: SdkClient | null }) {
   // What the flow opens with (a saved transfer, a history entry, the URL state), and the history's environment.
   const [start, setStart] = useState<FlowStart>();
   const [historyEnv, setHistoryEnv] = useState<string>();
+  // The backup file and target Restore from backup in History opens Install with.
+  const [restore, setRestore] = useState<{ file: File; targetId: string }>();
   // The URL state read at startup: undefined while reading, null once applied (or when there's none).
   const [reopen, setReopen] = useState<UrlState | null>();
   useEffect(() => {
@@ -27,12 +29,16 @@ export function App({ client }: { client: SdkClient | null }) {
   const home = () => {
     setScreen('home');
     setStart(undefined);
+    setRestore(undefined);
     if (client) saveUrlState(client, null);
   };
   // The flows capture their defaults when they mount, so they only mount once the environments are in.
   const ready = !!client && !loading && !error;
   // Environments reloading under an open flow: back to Home, so the flow remounts with the new list.
-  if (screen !== 'home' && !ready) setScreen('home');
+  if (screen !== 'home' && !ready) {
+    setScreen('home');
+    setRestore(undefined);
+  }
 
   // Opens a screen; environment ids this app can no longer reach are dropped.
   const open = useCallback(
@@ -65,7 +71,7 @@ export function App({ client }: { client: SdkClient | null }) {
   const onHistoryEnv = useCallback((envId: string) => client && saveUrlState(client, { screen: 'history', envId }), [client]);
 
   if (client && ready && screen !== 'home') {
-    if (screen === 'install') return <InstallFlow client={client} envs={envs} onHome={home} />;
+    if (screen === 'install') return <InstallFlow client={client} envs={envs} onHome={home} initial={restore} />;
     if (screen === 'history')
       return (
         <HistoryView
@@ -75,6 +81,10 @@ export function App({ client }: { client: SdkClient | null }) {
           initialEnvId={historyEnv}
           onEnvChange={onHistoryEnv}
           onOpen={envs.length >= 2 ? (s) => open('transfer', s) : undefined}
+          onRestore={(file, targetId) => {
+            setRestore({ file, targetId });
+            setScreen('install');
+          }}
         />
       );
     return <Flow client={client} mode={screen} envs={envs} onHome={home} initial={start} onState={onFlowState} />;

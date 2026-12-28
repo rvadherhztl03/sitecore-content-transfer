@@ -6,9 +6,10 @@ import { fakeClient } from '@/test/fakeClient';
 
 const ENV: Env = { id: 'r1', name: 'Dev', contextId: 'ctx-dev' };
 
-const item = (name: string, path: string, hasChildren = false) => ({
+const item = (name: string, path: string, hasChildren = false, displayName?: string) => ({
   itemId: name,
   name,
+  displayName,
   path,
   children: { nodes: hasChildren ? [{ itemId: 'child' }] : [] },
 });
@@ -20,9 +21,9 @@ const TREE: Record<string, ReturnType<typeof item>[]> = {
 };
 const byPath = (params: { body: { variables: { path: string } } }) => reply(...(TREE[params.body.variables.path] ?? []));
 
-function setup(selectedPaths: string[] = [], title?: string) {
+function setup(selectedPaths: string[] = [], title?: string, extra: Parameters<typeof fakeClient>[0] = {}) {
   const onToggle = vi.fn();
-  const { client, calls } = fakeClient({ 'xmc.authoring.graphql': byPath });
+  const { client, calls } = fakeClient({ 'xmc.authoring.graphql': byPath, ...extra });
   const view = render(<ContentTree client={client} env={ENV} selectedPaths={selectedPaths} onToggle={onToggle} title={title} />);
   return { onToggle, calls, ...view };
 }
@@ -64,7 +65,7 @@ describe('ContentTree', () => {
     const expand = await screen.findByRole('button', { name: 'Expand content' });
     fireEvent.click(expand);
     expect(await screen.findByText('Home')).toBeInTheDocument();
-    expect(expand).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('treeitem', { name: 'content' })).toHaveAttribute('aria-expanded', 'true');
     expect(expand).toHaveAccessibleName('Collapse content');
   });
 
@@ -167,9 +168,108 @@ describe('ContentTree', () => {
     expect(await screen.findByText('qa-only')).toBeInTheDocument();
 
     releaseDev();
-    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    await vi.waitFor(() => expect(calls.filter((c) => c.key === 'xmc.authoring.graphql')).toHaveLength(2));
     await new Promise((r) => setTimeout(r, 0));
     expect(screen.queryByText('dev-only')).not.toBeInTheDocument();
     expect(screen.getByText('qa-only')).toBeInTheDocument();
+  });
+
+  describe('Start from', () => {
+    const SITES = {
+      'xmc.sites.listSites': () => ({ data: [{ id: 's1', name: 'home', displayName: 'Home Site', collectionId: 'c1' }] }),
+      'xmc.sites.listCollections': () => ({ data: [{ id: 'c1', name: 'acme' }] }),
+    };
+
+    it('re-roots the tree at the picked site, keeping selection by path', async () => {
+      TREE['/sitecore/content/acme/home'] = [item('Page', '/sitecore/content/acme/home/Page')];
+      const { calls } = setup(['/sitecore/content/acme/home/Page'], undefined, SITES);
+      await screen.findByText('media library');
+      const picker = screen.getByLabelText('Start from');
+      expect(picker).toHaveValue('/sitecore');
+      await screen.findByRole('option', { name: 'Home Site' });
+      fireEvent.change(picker, { target: { value: '/sitecore/content/acme/home' } });
+      expect(await screen.findByText('Page')).toBeInTheDocument();
+      expect(screen.queryByText('media library')).not.toBeInTheDocument();
+      expect(screen.getByRole('checkbox', { name: 'Select /sitecore/content/acme/home/Page' })).toBeChecked();
+      expect(screen.getByRole('treeitem', { name: 'Page' })).toHaveAttribute('aria-selected', 'true');
+      expect(calls.at(-1)?.params.body.variables.path).toBe('/sitecore/content/acme/home');
+      // The pick remounts the picker: it keeps focus, so arrow keys can step on to the next site.
+      expect(screen.getByLabelText('Start from')).toHaveFocus();
+    });
+
+    it('offers only All content when the sites cannot be listed', async () => {
+      setup([], undefined, { ...SITES, 'xmc.sites.listSites': () => ({ status: 500 }) });
+      await screen.findByText('content');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.getAllByRole('option').map((o) => o.textContent)).toEqual(['All content']);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+  });
+
+  it('labels items by display name, with the item name beside it when different', async () => {
+    const { client } = fakeClient({ 'xmc.authoring.graphql': () => reply(item('home-page', '/sitecore/home-page', true, 'Home Page')) });
+    render(<ContentTree client={client} env={ENV} selectedPaths={[]} onToggle={vi.fn()} />);
+    expect(await screen.findByRole('treeitem', { name: 'Home Page' })).toHaveTextContent('home-page');
+    expect(screen.getByRole('button', { name: 'Expand Home Page' })).toBeInTheDocument();
+  });
+
+  it('shows more children when there is another page', async () => {
+    const { client, calls } = fakeClient({
+      'xmc.authoring.graphql': (p) =>
+        p.body.variables.after === 'c1'
+          ? reply(item('b', '/sitecore/b'))
+          : { data: { data: { item: { children: { nodes: [item('a', '/sitecore/a')], pageInfo: { hasNextPage: true, endCursor: 'c1' } } } } } },
+    });
+    render(<ContentTree client={client} env={ENV} selectedPaths={[]} onToggle={vi.fn()} />);
+    expect(await screen.findByText(/Showing first 1 items/)).toBeInTheDocument();
+    expect(screen.getByRole('treeitem', { name: 'a' })).toHaveAttribute('aria-setsize', '-1');
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
+    expect(await screen.findByText('b')).toBeInTheDocument();
+    expect(screen.getByText('a')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Show more' })).not.toBeInTheDocument();
+    // The button is gone, so focus moves to the first added row rather than dropping to the page.
+    expect(screen.getByRole('treeitem', { name: 'b' })).toHaveFocus();
+    expect(calls.filter((c) => c.key === 'xmc.authoring.graphql').at(-1)?.params.body.variables.after).toBe('c1');
+  });
+
+  it('is a tree with one Tab stop that arrow keys, Space and Enter drive', async () => {
+    const { onToggle } = setup();
+    const content = await screen.findByRole('treeitem', { name: 'content' });
+    const media = screen.getByRole('treeitem', { name: 'media library' });
+    expect(screen.getByRole('tree')).toHaveAttribute('aria-multiselectable', 'true');
+    expect(content).toHaveAttribute('aria-level', '1');
+    expect(content).toHaveAttribute('aria-posinset', '1');
+    expect(content).toHaveAttribute('aria-expanded', 'false');
+    expect(media).not.toHaveAttribute('aria-expanded');
+    const tabStops = () => [...document.querySelectorAll('[role=tree] [tabindex]')].filter((el) => el.getAttribute('tabindex') === '0');
+    expect(tabStops()).toEqual([content]);
+
+    content.focus();
+    fireEvent.keyDown(content, { key: 'ArrowDown' });
+    expect(media).toHaveFocus();
+    expect(tabStops()).toEqual([media]);
+    fireEvent.keyDown(media, { key: 'ArrowUp' });
+    expect(content).toHaveFocus();
+
+    fireEvent.keyDown(content, { key: 'ArrowRight' });
+    const home = await screen.findByRole('treeitem', { name: 'Home' });
+    expect(content).toHaveAttribute('aria-expanded', 'true');
+    expect(home).toHaveAttribute('aria-level', '2');
+    fireEvent.keyDown(content, { key: 'ArrowRight' });
+    expect(home).toHaveFocus();
+    fireEvent.keyDown(home, { key: 'ArrowLeft' });
+    expect(content).toHaveFocus();
+    fireEvent.keyDown(content, { key: 'ArrowLeft' });
+    expect(content).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('Home')).not.toBeInTheDocument();
+
+    fireEvent.keyDown(content, { key: ' ' });
+    expect(onToggle).toHaveBeenCalledWith('/sitecore/content', true);
+    fireEvent.keyDown(content, { key: 'Enter' });
+    expect(content).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(content, { key: 'End' });
+    expect(media).toHaveFocus();
+    fireEvent.keyDown(media, { key: 'Home' });
+    expect(content).toHaveFocus();
   });
 });

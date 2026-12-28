@@ -83,9 +83,10 @@ const infoOf = (sets: ChunkSet[]) => ({
 
 // Children per page of the authoring API's cursor paging.
 export const CHILDREN_PAGE = 1000;
-const CHILDREN_PAGE_QUERY = `query ChildPaths($path: String!, $first: Int!, $after: String) {
+// The page size goes in as a literal: the schema types `first` as PaginationAmount, not Int.
+const CHILDREN_PAGE_QUERY = `query ChildPaths($path: String!, $after: String) {
   item(where: { path: $path, database: "master" }) {
-    children(first: $first, after: $after) { nodes { path } pageInfo { hasNextPage endCursor } }
+    children(first: ${CHILDREN_PAGE}, after: $after) { nodes { path } pageInfo { hasNextPage endCursor } }
   }
 }`;
 
@@ -104,7 +105,7 @@ async function childPaths(client: SdkClient, env: Env, path: string, signal?: Ab
   let after: string | null = null;
   for (;;) {
     signal?.throwIfAborted();
-    const children: ChildPage | undefined = (await graphql(client, env, CHILDREN_PAGE_QUERY, { path, first: CHILDREN_PAGE, after }))?.item?.children;
+    const children: ChildPage | undefined = (await graphql(client, env, CHILDREN_PAGE_QUERY, { path, after }))?.item?.children;
     paths.push(...(children?.nodes ?? []).map((n) => n.path));
     if (paths.length > MAX_CHILDREN) {
       throw new Error(`${path} has more than ${num(MAX_CHILDREN)} children, too many for + Children: pick + Everything below for it instead.`);
