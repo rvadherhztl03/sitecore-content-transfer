@@ -109,9 +109,12 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
     same: 'Same',
   };
 
+  // Whether a comparison was started, by `auto` or the author: `auto` starts one only if none was.
+  const started = useRef(false);
   const compare = async (from = root) => {
     const path = from.trim();
     if (!path) return;
+    started.current = true;
     run.current?.abort();
     const ctrl = new AbortController();
     run.current = ctrl;
@@ -134,10 +137,8 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
     }
   };
   // `auto`: compares once on mount, from the given path or, once the sites are listed, the first site's root.
-  const started = useRef(false);
   useEffect(() => {
     if (!auto || started.current || (initialPath === undefined && sites === null)) return;
-    started.current = true;
     const from = initialPath ?? sites?.[0]?.path ?? '/sitecore/content';
     setRoot(from);
     void compare(from);
@@ -163,11 +164,12 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
   const count = (s: CompareStatus) => dated.filter((i) => i.status === s).length;
   const newer = dated.filter(NEWER);
   // `auto` ticks them once per comparison, after the history read settles so the Changed since date has applied.
-  // Render-phase, like a derived reset: the author can untick any afterwards.
+  // Render-phase, like a derived reset: the author can untick any afterwards. Picks the author made while the history
+  // was still loading stay as they are.
   const [ticked, setTicked] = useState<typeof done>(null);
   if (auto && done && historyRead && ticked !== done) {
     setTicked(done);
-    setPicked(new Set(newer.map((i) => i.path)));
+    if (picked.size === 0) setPicked(new Set(newer.map((i) => i.path)));
   }
   // Then the statuses that are on. ponytail: the list stays flat, so a shown child keeps its indent when its parent is hidden.
   const visible = dated.filter((i) => shown.has(i.status));
@@ -252,7 +254,7 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
           </Alert>
         )}
         {done && auto && historyRead && newer.length === 0 ? (
-          <p role="status" className="text-success-700 px-1 text-sm font-medium">{`Nothing to send: ${target.name} is up to date under ${done.root}.`}</p>
+          <p role="status" className="text-success-700 px-1 text-sm font-medium">{stamp ? `Nothing newer or missing under ${done.root} since ${since}.` : `Nothing to send: ${target.name} is up to date under ${done.root}.`}</p>
         ) : (
           done &&
           differences === 0 && <p role="status" className="text-success-700 px-1 text-sm font-medium">{`No differences under ${done.root}.`}</p>

@@ -43,7 +43,7 @@ Sitecore's API has no item-and-children scope, so `+ Children` is expanded when 
 
 ### Sync environments
 
-**Sync environments** on Home is a transfer to exactly one target (say Dev → UAT) that opens Content on **Compare with** `<target>`: it compares from the source's first site (or `/sitecore/content` without sites) and, once the target's history is read so **Changed since** applies, ticks what **Select newer and missing** would. Untick anything you don't want, then **Transfer N items** adds them to the list and goes to Review, with its pre-flight check, backup and typed confirmation for production as usual. **Nothing to send** says when the target is up to date under that path. A reload reopens it as a normal transfer.
+**Sync environments** on Home is a transfer to exactly one target (say Dev → UAT) that opens Content on **Compare with** `<target>`: it compares from the source's first site (or `/sitecore/content` without sites) and, once the target's history is read so **Changed since** applies, ticks what **Select newer and missing** would (picks you make before the history is read stay as they are). Untick anything you don't want, then **Transfer N items** makes them the list and goes to Review (going back and Transfer again sends only what's still ticked), with its pre-flight check, backup and typed confirmation for production as usual. **Nothing to send** says when the target is up to date under that path (with a Changed since date: **Nothing newer or missing under** `<path>` **since** `<date>`). A sync needs one target and says so when more are picked. It neither restores nor saves the source's unsent list, which waits for the next normal transfer. A reload reopens it as a normal transfer.
 
 ### Copy one language
 

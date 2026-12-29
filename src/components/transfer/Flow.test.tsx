@@ -361,10 +361,40 @@ describe('Flow', () => {
         setup({ initial: { sync: true } });
         expect(screen.getByRole('heading', { level: 1, name: 'Which environments should match?' })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+        expect(screen.queryByText('Sync sends to one environment: pick one.')).not.toBeInTheDocument();
         fireEvent.click(radio('To', PROD));
         expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+        expect(screen.getByText('Sync sends to one environment: pick one.')).toBeInTheDocument();
         fireEvent.click(radio('To', QA));
         expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+      });
+
+      it('after Back from Review, Transfer sends only what is still ticked', async () => {
+        setup({ compare: COMPARE, initial: { sync: true } });
+        click('Continue');
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Transfer 2 items' })).toBeEnabled());
+        click('Transfer 2 items');
+        expect(screen.getAllByText(`${C}/News`).length).toBeGreaterThan(0);
+        click('Back');
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Transfer 2 items' })).toBeEnabled());
+        fireEvent.click(screen.getByRole('checkbox', { name: `Pick ${C}/News` }));
+        click('Transfer 1 item');
+        expect(screen.getByRole('heading', { level: 1, name: 'Ready to transfer' })).toBeInTheDocument();
+        expect(screen.getAllByText(`${C}/Home`).length).toBeGreaterThan(0);
+        expect(screen.queryByText(`${C}/News`)).not.toBeInTheDocument();
+      });
+
+      it("neither sends nor overwrites the source's unsent list", async () => {
+        const kept = [newTree('/sitecore/content/Draft')];
+        localStorage.setItem('content-transfer:draft:dev', JSON.stringify(kept));
+        setup({ compare: COMPARE, initial: { sync: true } });
+        click('Continue');
+        expect(screen.queryByText(/Restored your unsent list/)).not.toBeInTheDocument();
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Transfer 2 items' })).toBeEnabled());
+        click('Transfer 2 items');
+        expect(screen.queryByText('/sitecore/content/Draft')).not.toBeInTheDocument();
+        expect(JSON.parse(localStorage.getItem('content-transfer:draft:dev')!)).toEqual(kept);
+        localStorage.clear();
       });
 
       it('opens on Compare with the newer and missing items ticked, and Transfer lands on Review, still asking for the production name', async () => {

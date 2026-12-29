@@ -91,8 +91,9 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   const [sourceId, setSourceId] = useState<string | undefined>(initial?.sourceId ?? envs[0]?.id);
   // The targets, in the order picked: a transfer writes to each in turn.
   const [targetIds, setTargetIds] = useState<string[]>(initial?.targetIds ?? (envs[1] ? [envs[1].id] : []));
-  // Without a list to open, the unsent list this browser kept for the source comes back, with a notice.
-  const [draft] = useState(() => (initial?.trees ? [] : readDraft(initial?.sourceId ?? envs[0]?.id)));
+  // Without a list to open, the unsent list this browser kept for the source comes back, with a notice. A sync neither
+  // reads nor saves it: its list is only what Compare ticked, and the draft waits for the next normal transfer.
+  const [draft] = useState(() => (initial?.trees || sync ? [] : readDraft(initial?.sourceId ?? envs[0]?.id)));
   const [trees, setTrees] = useState<DataTree[]>(initial?.trees ?? draft);
   const [restored, setRestored] = useState(draft.length);
   // The Content step's left panel (transfer only): the tree (`browse`), or a comparison with one target (its id), each
@@ -189,17 +190,17 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   // The list is kept as the source's draft until it's sent. An opened list (a saved transfer, Run again) only once it's
   // edited, so it doesn't replace the draft the source already had.
   useEffect(() => {
-    if (trees !== initial?.trees) saveDraft(sourceId, trees);
-  }, [sourceId, trees, initial?.trees]);
+    if (!sync && trees !== initial?.trees) saveDraft(sourceId, trees);
+  }, [sync, sourceId, trees, initial?.trees]);
   // The route and step go to the URL state; a run that ended clears it, and a successful one its draft too.
   const ended = run?.result;
   const ranFrom = run?.source?.id;
   const hasRun = !!run;
   useEffect(() => {
-    if (ended === 'success' && restoringId === undefined) saveDraft(ranFrom, []);
+    if (ended === 'success' && restoringId === undefined && !sync) saveDraft(ranFrom, []);
     if (ended) onState?.(null);
     else if (!hasRun) onState?.({ step: current, sourceId, targetIds });
-  }, [ended, ranFrom, restoringId, hasRun, current, sourceId, targetIds, onState]);
+  }, [ended, ranFrom, restoringId, sync, hasRun, current, sourceId, targetIds, onState]);
 
   const go = (i: number) => {
     runner.reset();
@@ -212,7 +213,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     if (id === sourceId) return;
     setSourceId(id);
     // The queued paths may not exist on another source, nor the language; that source's own draft comes back.
-    const kept = readDraft(id);
+    const kept = sync ? [] : readDraft(id);
     setTrees(kept);
     setRestored(kept.length);
     setCopy((c) => (c.kind === 'language' ? { kind: 'language', language: '' } : c));
@@ -494,6 +495,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
             </>
           )}
         </div>
+        {sync && targets.length > 1 && <p className="text-warning-600 text-sm">Sync sends to one environment: pick one.</p>}
         {transfer && (
           <fieldset className="m-0 flex min-w-0 flex-col gap-2.5 rounded-[14px] border bg-white p-5">
             <legend className="text-muted-foreground px-1.5 text-sm font-semibold tracking-wider uppercase">What to copy</legend>
@@ -637,7 +639,8 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
                       onTransfer={
                         sync
                           ? (rows) => {
-                              setTrees((tr) => mergeTrees(tr, rows));
+                              // Replaces the list, so what was unticked since an earlier Transfer is left out.
+                              setTrees(rows);
                               go(2);
                             }
                           : undefined

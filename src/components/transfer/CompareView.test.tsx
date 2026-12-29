@@ -179,6 +179,39 @@ describe('CompareView', () => {
       expect((walk[0] as any).params.body.query).toContain(`"${R}/Home"`);
     });
 
+    it("doesn't replace a comparison the author started before the sites were listed", async () => {
+      let list!: () => void;
+      const sites = new Promise<void>((r) => (list = r));
+      setup({ auto: true, initialPath: null, extra: { ...SITES, 'xmc.sites.listSites': (() => sites.then(() => SITES['xmc.sites.listSites']())) as any } });
+      fireEvent.change(screen.getByLabelText('Compare from'), { target: { value: R } });
+      compare();
+      await screen.findByRole('list', { name: 'Differences' });
+      await act(async () => list());
+      expect(screen.getByLabelText('Compare from')).toHaveValue(R);
+      expect(rows()).toHaveLength(5);
+    });
+
+    it('keeps picks the author made while the history was loading', async () => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const history = historyReply(historyStore('ctx-qa'));
+      const walk = compareReply({ 'ctx-dev': SOURCE, 'ctx-qa': TARGET });
+      setup({ auto: true, gql: (p) => (isHistory(p) ? held.then(() => history(p)) : walk(p)) });
+      fireEvent.click(await screen.findByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` }));
+      await act(async () => release());
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` })).toBeChecked();
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeChecked();
+      expect(screen.getByRole('button', { name: 'Transfer 1 item' })).toBeEnabled();
+    });
+
+    it('says nothing is newer or missing since the Changed since date', async () => {
+      const same = { ...SOURCE, [`${R}/Data`]: { id: 'data', rev: 'r1', updated: '20261020T000000Z' } };
+      setup({ auto: true, source: SOURCE, target: same });
+      expect(await screen.findByText(`Nothing to send: Acme · QA is up to date under ${R}.`)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText('Changed since'), { target: { value: '2026-10-01' } });
+      expect(screen.getByText(`Nothing newer or missing under ${R} since 2026-10-01.`)).toBeInTheDocument();
+    });
+
     it('says when there is nothing to send', async () => {
       setup({ auto: true, target: SOURCE });
       expect(await screen.findByText(`Nothing to send: Acme · QA is up to date under ${R}.`)).toBeInTheDocument();
