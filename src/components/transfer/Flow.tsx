@@ -45,9 +45,10 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 type Mode = 'transfer' | 'export';
 /**
  * Where a flow opens, from a saved transfer, a history entry or the URL state. Unknown environment ids count as unpicked,
- * and so does a target blocked in its settings. Back up and publish always start as on a new transfer.
+ * and so does a target blocked in its settings. Back up and publish always start as on a new transfer. `sync` (Sync
+ * environments): one target, and Content opens on Compare, which ticks what's newer or missing and can go straight to Review.
  */
-export type FlowStart = { step?: number; sourceId?: string; targetIds?: string[]; trees?: DataTree[]; language?: string };
+export type FlowStart = { step?: number; sourceId?: string; targetIds?: string[]; trees?: DataTree[]; language?: string; sync?: boolean };
 /** The step and route, as the user moves; null once a run has ended. */
 export type FlowState = { step: number; sourceId?: string; targetIds: string[] };
 type Props = { client: SdkClient; mode: Mode; envs: Env[]; onHome(): void; initial?: FlowStart; onState?(state: FlowState | null): void };
@@ -80,6 +81,7 @@ const mergeResults = (before: LanguageResult[], retry: LanguageResult[]): Langua
 /** The transfer and export flow: Route ▸ Content ▸ Review ▸ Run. Owns the route, the queue and the run. */
 export function Flow({ client, mode, envs: granted, onHome, initial, onState }: Props) {
   const transfer = mode === 'transfer';
+  const sync = transfer && !!initial?.sync;
   // Each environment with its own settings (role, blocked as a target), read when the flow starts.
   const { envs, save: saveSettings, failed, retry, reload } = useEnvSettings(client, granted);
   // Why the last Start stopped short after reading the targets' settings again.
@@ -94,8 +96,8 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   const [trees, setTrees] = useState<DataTree[]>(initial?.trees ?? draft);
   const [restored, setRestored] = useState(draft.length);
   // The Content step's left panel (transfer only): the tree (`browse`), or a comparison with one target (its id), each
-  // opened on first use and kept while switching.
-  const [view, setView] = useState('browse');
+  // opened on first use and kept while switching. A sync opens on its target's (`compare`, whichever target it is by then).
+  const [view, setView] = useState(sync ? 'compare' : 'browse');
   const [compared, setCompared] = useState<string[]>([]);
   // The production targets whose box is ticked: a fresh visit to Review needs them ticked again.
   const [prodFor, setProdFor] = useState<string[]>([]);
@@ -135,12 +137,13 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   const targets = transfer
     ? targetIds.flatMap((id) => envs.filter((e) => e.id === id && e.id !== sourceId && !e.blockAsTarget)).sort((a, b) => +needsProdConfirm(a) - +needsProdConfirm(b))
     : [];
-  const routeOk = !!source && (!transfer || targets.length > 0);
+  // A sync compares with one target.
+  const routeOk = !!source && (!transfer || (sync ? targets.length === 1 : targets.length > 0));
   // A language copy deletes nothing, so only a production target needs its name typed.
   const prodOk = targets.every((t) => !needsTypedConfirm(t, copy.kind === 'language' ? [] : trees) || prodFor.includes(t.id));
   const names = listOf(targets.map((t) => t.name));
   // A comparison with a target that's no longer picked falls back to the tree.
-  const viewing = targets.some((t) => t.id === view) ? view : 'browse';
+  const viewing = targets.some((t) => t.id === view) ? view : view === 'compare' && targets[0] ? targets[0].id : 'browse';
   // Lost the route on a later step (an environment vanished): back to Route, so re-picking a card doesn't
   // jump ahead to the remembered step. Render-phase reset; this pass still shows Route.
   if (!run && !routeOk && step) setStep(0);
@@ -442,7 +445,9 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
   } else if (current === 0) {
     body = (
       <main className={MAIN}>
-        {transfer ? (
+        {sync ? (
+          <PageHeading title="Which environments should match?" sub="Pick the environment with the latest content and the one to bring up to date." />
+        ) : transfer ? (
           <PageHeading title="Where is the content going?" sub="Pick the environment to copy from and one or more to copy into." />
         ) : (
           <PageHeading title="Where is the content coming from?" sub="Pick the environment to package content from." />
@@ -583,7 +588,14 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     if (current === 1) {
       body = (
         <main className={MAIN}>
-          <PageHeading title="What should be copied?" sub={`Tick items in ${source!.name}, or paste a path. Each item can bring everything under it.`} />
+          {sync ? (
+            <PageHeading
+              title="Newer and missing items"
+              sub={`Ticked: newer on ${source!.name} or missing on ${targets[0].name}. Untick anything you don't want to send.`}
+            />
+          ) : (
+            <PageHeading title="What should be copied?" sub={`Tick items in ${source!.name}, or paste a path. Each item can bring everything under it.`} />
+          )}
           <div className="flex flex-wrap items-start gap-5">
             <div className="flex min-w-0 flex-[1_1_400px] flex-col gap-3">
               {transfer && (
@@ -607,7 +619,8 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
                 />
               </div>
               {targets
-                .filter((t) => compared.includes(t.id))
+                // A sync's one comparison stays mounted from the start.
+                .filter((t) => sync || compared.includes(t.id))
                 .map((t) => (
                   <div key={t.id} hidden={viewing !== t.id} className={viewing === t.id ? 'flex flex-col' : undefined}>
                     <CompareView
@@ -616,8 +629,19 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
                       client={client}
                       source={source!}
                       target={t}
-                      initialPath={trees[0]?.itemPath}
+                      // A sync starts from a site (or all content), not from whatever the list holds.
+                      initialPath={sync ? undefined : trees[0]?.itemPath}
                       onAdd={(rows) => setTrees((tr) => mergeTrees(tr, rows))}
+                      auto={sync}
+                      // Through go, like Review transfer: Review's checks, backup and typed confirmation all still apply.
+                      onTransfer={
+                        sync
+                          ? (rows) => {
+                              setTrees((tr) => mergeTrees(tr, rows));
+                              go(2);
+                            }
+                          : undefined
+                      }
                     />
                   </div>
                 ))}
@@ -720,7 +744,7 @@ export function Flow({ client, mode, envs: granted, onHome, initial, onState }: 
     <div ref={page} className="bg-muted flex min-h-screen flex-col">
       {/* No way out through the header while running (leaving would abort the run), and no Cancel or step links
           once a run exists: RunView's own buttons lead on. */}
-      <AppHeader crumb={transfer ? 'New transfer' : 'New export'} onHome={running ? undefined : onHome} onCancel={run ? undefined : onHome} />
+      <AppHeader crumb={sync ? 'Sync environments' : transfer ? 'New transfer' : 'New export'} onHome={running ? undefined : onHome} onCancel={run ? undefined : onHome} />
       <Stepper steps={steps} current={current} locked={!!run} onGo={go} />
       {!run && (failed.length > 0 || startError) && (
         <div className="mx-auto flex w-full max-w-[1120px] flex-col gap-3 px-4 pt-5 sm:px-8">

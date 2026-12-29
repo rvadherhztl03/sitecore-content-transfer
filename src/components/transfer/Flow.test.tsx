@@ -317,8 +317,8 @@ describe('Flow', () => {
     it('picks new and changed items from a comparison into the list, and Browse still shows the tree', async () => {
       setup({
         compare: {
-          'ctx-dev': { [R]: { id: 'root', rev: '1' }, [`${R}/Home`]: { id: 'home', rev: '2' }, [`${R}/News`]: { id: 'news', rev: '1' } },
-          'ctx-qa': { [R]: { id: 'root', rev: '1' }, [`${R}/Home`]: { id: 'home', rev: '1' } },
+          'ctx-dev': { [R]: { id: 'root', rev: '1' }, [`${R}/Home`]: { id: 'home', rev: '2', updated: '20261015T000000Z' }, [`${R}/News`]: { id: 'news', rev: '1' } },
+          'ctx-qa': { [R]: { id: 'root', rev: '1' }, [`${R}/Home`]: { id: 'home', rev: '1', updated: '20261001T000000Z' } },
         },
       });
       await toContent();
@@ -328,7 +328,7 @@ describe('Flow', () => {
       fireEvent.change(screen.getByLabelText('Compare from'), { target: { value: R } });
       click('Compare');
       await screen.findByRole('list', { name: 'Differences' });
-      click('Select all new and changed');
+      click('Select newer and missing');
       click('Add 2 to the list');
       expect(screen.getByRole('heading', { name: 'Selected 2' })).toBeInTheDocument();
       expect(screen.getByLabelText(`If ${R}/Home exists`)).toHaveTextContent('Replace this item only');
@@ -347,6 +347,43 @@ describe('Flow', () => {
       addPath(HOME);
       fireEvent.click(tab('Compare with Acme · QA'));
       expect(screen.getByLabelText('Compare from')).toHaveValue(HOME);
+    });
+
+    describe('Sync environments', () => {
+      const C = '/sitecore/content';
+      const COMPARE = {
+        'ctx-dev': { [C]: { id: 'c', rev: '1' }, [`${C}/Home`]: { id: 'home', rev: '2', updated: '20261015T000000Z' }, [`${C}/News`]: { id: 'news', rev: '1' } },
+        'ctx-prod': { [C]: { id: 'c', rev: '1' }, [`${C}/Home`]: { id: 'home', rev: '1', updated: '20261001T000000Z' } },
+        'ctx-qa': { [C]: { id: 'c', rev: '1' }, [`${C}/Home`]: { id: 'home', rev: '1', updated: '20261001T000000Z' } },
+      };
+
+      it('takes exactly one target', () => {
+        setup({ initial: { sync: true } });
+        expect(screen.getByRole('heading', { level: 1, name: 'Which environments should match?' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+        fireEvent.click(radio('To', PROD));
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+        fireEvent.click(radio('To', QA));
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+      });
+
+      it('opens on Compare with the newer and missing items ticked, and Transfer lands on Review, still asking for the production name', async () => {
+        setup({ compare: COMPARE, initial: { sync: true, targetIds: ['prod'] } });
+        click('Continue');
+        expect(screen.getByRole('heading', { level: 1, name: 'Newer and missing items' })).toBeInTheDocument();
+        expect(screen.getByText("Ticked: newer on Acme · Development or missing on Acme Production. Untick anything you don't want to send.")).toBeInTheDocument();
+        expect(tab('Compare with Acme Production')).toBeChecked();
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Transfer 2 items' })).toBeEnabled());
+        click('Transfer 2 items');
+        expect(screen.getByRole('heading', { level: 1, name: 'Ready to transfer' })).toBeInTheDocument();
+        expect(screen.getAllByText(`${C}/Home`).length).toBeGreaterThan(0);
+        expect(screen.getAllByText(`${C}/News`).length).toBeGreaterThan(0);
+        await checked();
+        const start = () => screen.getByRole('button', { name: 'Start transfer' });
+        expect(start()).toBeDisabled();
+        confirmWrite(PROD);
+        expect(start()).toBeEnabled();
+      });
     });
 
     it('export has no target to compare with', async () => {

@@ -59,7 +59,7 @@ describe('App', () => {
     render(<App client={null} />);
     expect(screen.getByRole('heading', { name: 'What would you like to do?' })).toBeInTheDocument();
     expect(screen.getByRole('status', { name: 'Loading environments' })).toBeInTheDocument();
-    for (const name of ['Start a transfer', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    for (const name of ['Start a transfer', 'Sync environments', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
     expect(screen.queryByText(/environments? connected/)).not.toBeInTheDocument();
     expect(screen.queryByText(ONE_ENV)).not.toBeInTheDocument();
   });
@@ -73,6 +73,16 @@ describe('App', () => {
     click('Cancel');
     expect(await start()).toBeInTheDocument();
     expect(screen.getByText('3 environments connected')).toBeInTheDocument();
+  });
+
+  it('Sync environments opens a transfer that takes one target', async () => {
+    setup();
+    await start();
+    expect(screen.getByText("Compare two environments and send only what's newer or missing.")).toBeInTheDocument();
+    click('Sync environments');
+    expect(await screen.findByRole('heading', { name: 'Which environments should match?' })).toBeInTheDocument();
+    fireEvent.click(within(screen.getByRole('group', { name: 'To' })).getByRole('checkbox', { name: /Production/ }));
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
   });
 
   it('drops the flow when going Home: the next open starts fresh', async () => {
@@ -137,7 +147,7 @@ describe('App', () => {
     expect(await screen.findByText(MISSING)).toBeInTheDocument();
     expect(screen.getByText(ONE_ENV)).toBeInTheDocument();
     expect(screen.queryByText(/environments? connected/)).not.toBeInTheDocument();
-    for (const name of ['Start a transfer', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    for (const name of ['Start a transfer', 'Sync environments', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
   });
 
   it('shows a Retry alert when the context fails, and Retry reloads', async () => {
@@ -148,7 +158,7 @@ describe('App', () => {
     });
     expect(await screen.findByRole('alert')).toHaveTextContent('no context');
     expect(screen.queryByText(/environments? connected/)).not.toBeInTheDocument();
-    for (const name of ['Start a transfer', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
+    for (const name of ['Start a transfer', 'Sync environments', 'Create a package', 'Install a package', 'View history']) expect(screen.getByRole('button', { name })).toBeDisabled();
     click('Retry');
     expect(await screen.findByText('3 environments connected')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
