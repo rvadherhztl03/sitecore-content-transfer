@@ -100,7 +100,8 @@ export function App({ client }: { client: SdkClient | null }) {
         loading={loading}
         error={error}
         onRetry={retry}
-        onOpen={(s) => open(s)}
+        // ponytail: a sync's URL state is saved as a plain transfer, so a reload reopens it as one; persist `sync` if that matters.
+        onOpen={(s) => (s === 'sync' ? open('transfer', { sync: true }) : open(s))}
         onOpenSaved={(s) => open('transfer', s)}
       />
     </div>

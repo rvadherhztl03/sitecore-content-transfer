@@ -9,12 +9,14 @@ import { Icon } from '@/lib/icon';
 import { deleteSaved, loadSaved, type SavedTransfer } from '@/lib/saved';
 import type { Env, SdkClient } from '@/lib/sdk';
 import { cn } from '@/lib/utils';
-import { mdiChevronDown, mdiDatabaseArrowRight, mdiDownload, mdiHistory, mdiUpload } from '@mdi/js';
+import { mdiChevronDown, mdiDatabaseArrowRight, mdiDownload, mdiHistory, mdiSync, mdiUpload } from '@mdi/js';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { useState } from 'react';
 
 export type Screen = 'transfer' | 'export' | 'install' | 'history';
+/** What Home's cards open: a screen, or a transfer in sync mode (`sync`). */
+export type Action = Screen | 'sync';
 /** `client`: null until the environments are in. `onOpenSaved`: opens a transfer prefilled from a saved one. */
 type Props = {
   client?: SdkClient | null;
@@ -22,7 +24,7 @@ type Props = {
   loading: boolean;
   error: string | null;
   onRetry(): void;
-  onOpen(screen: Screen): void;
+  onOpen(action: Action): void;
   onOpenSaved?(start: FlowStart): void;
 };
 
@@ -42,6 +44,13 @@ const CARDS = [
     title: 'Transfer between environments',
     body: 'Copy items — and everything under them — straight from one environment into another.',
     action: 'Start a transfer',
+  },
+  {
+    screen: 'sync',
+    icon: mdiSync,
+    title: 'Sync environments',
+    body: "Compare two environments and send only what's newer or missing.",
+    action: 'Sync environments',
   },
   {
     screen: 'export',
@@ -242,8 +251,8 @@ export function Home({ client, envs, loading, error, onRetry, onOpen, onOpenSave
   // The v1 page's "Back to version 2" returns to this extension page.
   const pathname = usePathname();
   const ready = !loading && !error;
-  // Export, install and history need one environment; a transfer needs two.
-  const canOpen = (screen: Screen) => ready && envs.length >= (screen === 'transfer' ? 2 : 1);
+  // Export, install and history need one environment; a transfer or sync needs two.
+  const canOpen = (screen: Action) => ready && envs.length >= (screen === 'transfer' || screen === 'sync' ? 2 : 1);
 
   return (
     <main className={cn(MAIN, 'gap-8 pt-10 pb-14')}>

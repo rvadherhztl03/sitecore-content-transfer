@@ -28,13 +28,32 @@ const TARGET: Record<string, CompareFake> = {
   [`${R}/Old`]: { id: 'old', rev: 'r1' },
 };
 
-function setup({ source = SOURCE, target = TARGET, gql, limit, initialPath = R }: { source?: Record<string, CompareFake>; target?: Record<string, CompareFake>; gql?: (p: any) => FakeReply | Promise<FakeReply>; limit?: number; initialPath?: string } = {}) {
-  const { client, calls } = fakeClient({ [GQL]: gql ?? compareReply({ 'ctx-dev': source, 'ctx-qa': target }) });
+type Setup = {
+  source?: Record<string, CompareFake>;
+  target?: Record<string, CompareFake>;
+  gql?: (p: any) => FakeReply | Promise<FakeReply>;
+  limit?: number;
+  initialPath?: string | null;
+  auto?: boolean;
+  /** More handlers, e.g. the Sites API. */
+  extra?: Record<string, (p: any) => FakeReply>;
+};
+function setup({ source = SOURCE, target = TARGET, gql, limit, initialPath = R, auto, extra }: Setup = {}) {
+  const { client, calls } = fakeClient({ [GQL]: gql ?? compareReply({ 'ctx-dev': source, 'ctx-qa': target }), ...extra });
   const onAdd = vi.fn();
-  render(<CompareView client={client} source={DEV} target={QA} initialPath={initialPath} onAdd={onAdd} limit={limit} />);
-  return { onAdd, calls };
+  const onTransfer = vi.fn();
+  render(
+    <CompareView client={client} source={DEV} target={QA} initialPath={initialPath ?? undefined} onAdd={onAdd} limit={limit} auto={auto} onTransfer={auto ? onTransfer : undefined} />,
+  );
+  return { onAdd, onTransfer, calls };
 }
+// The source's one site: Home, in the Acme collection.
+const SITES = {
+  'xmc.sites.listSites': () => ({ data: [{ id: 's1', name: 'Home', displayName: 'Home Site', collectionId: 'c1' }] }),
+  'xmc.sites.listCollections': () => ({ data: [{ id: 'c1', name: 'Acme' }] }),
+};
 const compare = () => fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+const click = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
 const rows = () => within(screen.getByRole('list', { name: 'Differences' })).getAllByRole('listitem').map((li) => li.textContent);
 const chip = (name: RegExp) => within(screen.getByRole('group', { name: 'Show' })).getByRole('button', { name });
 
@@ -75,12 +94,12 @@ describe('CompareView', () => {
     expect(screen.getAllByRole('checkbox').map((c) => c.getAttribute('aria-label'))).toEqual([`Pick ${R}/Data`, `Pick ${R}/Home/News`, `Pick ${R}/Home/News/Launch`]);
   });
 
-  it('Select all new and changed, then Add puts the rows in the list', async () => {
+  it('Select newer and missing, then Add puts the rows in the list', async () => {
     const { onAdd } = setup();
     compare();
     await screen.findByRole('list', { name: 'Differences' });
     expect(screen.getByRole('button', { name: 'Add 0 to the list' })).toBeDisabled();
-    fireEvent.click(screen.getByRole('button', { name: 'Select all new and changed' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select newer and missing' }));
     fireEvent.click(screen.getByRole('button', { name: 'Add 3 to the list' }));
     expect(onAdd).toHaveBeenCalledWith([
       { itemPath: `${R}/Data`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
@@ -96,6 +115,108 @@ describe('CompareView', () => {
     fireEvent.click(await screen.findByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` }));
     fireEvent.click(screen.getByRole('button', { name: 'Add 1 to the list' }));
     expect(onAdd).toHaveBeenCalledWith([{ itemPath: `${R}/Home/News/Launch`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' }]);
+  });
+
+  it('Select newer and missing leaves out a changed item edited last on the target, which stays pickable by hand', async () => {
+    const { onAdd } = setup({ target: { ...TARGET, [`${R}/Data`]: { id: 'data', rev: 'r1', updated: '20261020T000000Z' } } });
+    compare();
+    await screen.findByRole('list', { name: 'Differences' });
+    expect(rows()[0]).toBe(`Data${R}/DataShow changesChanged · newer on Acme · QA`);
+    fireEvent.click(screen.getByRole('button', { name: 'Select newer and missing' }));
+    expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2 to the list' }));
+    expect(onAdd).toHaveBeenCalledWith([{ itemPath: `${R}/Home/News`, scope: 'ItemAndDescendants', mergeStrategy: 'KeepExistingItem' }]);
+    fireEvent.click(screen.getByRole('checkbox', { name: `Pick ${R}/Data` }));
+    expect(screen.getByRole('button', { name: 'Add 1 to the list' })).toBeEnabled();
+  });
+
+  describe('Start from', () => {
+    it('lists the sites, and picking one fills the path', async () => {
+      setup({ extra: SITES });
+      const site = await screen.findByRole('combobox', { name: 'Start from' });
+      fireEvent.change(site, { target: { value: `${R}/Home` } });
+      expect(screen.getByLabelText('Compare from')).toHaveValue(`${R}/Home`);
+      expect(site).toHaveValue(`${R}/Home`);
+    });
+
+    it('is not there when the sites cannot be listed', async () => {
+      const { calls } = setup({ extra: { ...SITES, 'xmc.sites.listSites': () => ({ status: 500 }) } });
+      await waitFor(() => expect(calls.some((c) => c.key === 'xmc.sites.listSites')).toBe(true));
+      await act(async () => {});
+      expect(screen.queryByRole('combobox', { name: 'Start from' })).not.toBeInTheDocument();
+      expect(screen.getByLabelText('Compare from')).toHaveValue(R);
+    });
+  });
+
+  describe('auto', () => {
+    it('compares on mount and ticks what is newer or missing; unticking changes the count, and Transfer sends the rows', async () => {
+      const { onTransfer, onAdd } = setup({ auto: true });
+      await screen.findByRole('list', { name: 'Differences' });
+      await waitFor(() => expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).toBeChecked());
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News` })).toBeChecked();
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` })).toBeChecked();
+      expect(screen.getByRole('button', { name: 'Add 3 to the list' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` }));
+      click('Transfer 2 items');
+      expect(onTransfer).toHaveBeenCalledWith([
+        { itemPath: `${R}/Data`, scope: 'SingleItem', mergeStrategy: 'OverrideExistingItem' },
+        { itemPath: `${R}/Home/News`, scope: 'SingleItem', mergeStrategy: 'KeepExistingItem' },
+      ]);
+      expect(onAdd).not.toHaveBeenCalled();
+    });
+
+    it("doesn't tick a changed item edited last on the target", async () => {
+      setup({ auto: true, target: { ...TARGET, [`${R}/Data`]: { id: 'data', rev: 'r1', updated: '20261020T000000Z' } } });
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Transfer 2 items' })).toBeEnabled());
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeChecked();
+    });
+
+    it('starts from the first site when no path is given', async () => {
+      const { calls } = setup({ auto: true, initialPath: null, extra: SITES });
+      await screen.findByRole('list', { name: 'Differences' });
+      expect(screen.getByLabelText('Compare from')).toHaveValue(`${R}/Home`);
+      const walk = calls.filter((c) => c.key === GQL && !isHistory(c.params));
+      expect((walk[0] as any).params.body.query).toContain(`"${R}/Home"`);
+    });
+
+    it("doesn't replace a comparison the author started before the sites were listed", async () => {
+      let list!: () => void;
+      const sites = new Promise<void>((r) => (list = r));
+      setup({ auto: true, initialPath: null, extra: { ...SITES, 'xmc.sites.listSites': (() => sites.then(() => SITES['xmc.sites.listSites']())) as any } });
+      fireEvent.change(screen.getByLabelText('Compare from'), { target: { value: R } });
+      compare();
+      await screen.findByRole('list', { name: 'Differences' });
+      await act(async () => list());
+      expect(screen.getByLabelText('Compare from')).toHaveValue(R);
+      expect(rows()).toHaveLength(5);
+    });
+
+    it('keeps picks the author made while the history was loading', async () => {
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const history = historyReply(historyStore('ctx-qa'));
+      const walk = compareReply({ 'ctx-dev': SOURCE, 'ctx-qa': TARGET });
+      setup({ auto: true, gql: (p) => (isHistory(p) ? held.then(() => history(p)) : walk(p)) });
+      fireEvent.click(await screen.findByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` }));
+      await act(async () => release());
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News/Launch` })).toBeChecked();
+      expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeChecked();
+      expect(screen.getByRole('button', { name: 'Transfer 1 item' })).toBeEnabled();
+    });
+
+    it('says nothing is newer or missing since the Changed since date', async () => {
+      const same = { ...SOURCE, [`${R}/Data`]: { id: 'data', rev: 'r1', updated: '20261020T000000Z' } };
+      setup({ auto: true, source: SOURCE, target: same });
+      expect(await screen.findByText(`Nothing to send: Acme · QA is up to date under ${R}.`)).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText('Changed since'), { target: { value: '2026-10-01' } });
+      expect(screen.getByText(`Nothing newer or missing under ${R} since 2026-10-01.`)).toBeInTheDocument();
+    });
+
+    it('says when there is nothing to send', async () => {
+      setup({ auto: true, target: SOURCE });
+      expect(await screen.findByText(`Nothing to send: Acme · QA is up to date under ${R}.`)).toBeInTheDocument();
+      expect(screen.queryByText(/No differences/)).not.toBeInTheDocument();
+    });
   });
 
   describe('Changed since', () => {
@@ -142,7 +263,7 @@ describe('CompareView', () => {
       expect(rows()).toEqual(ALL);
     });
 
-    it('Select all new and changed picks only those the date shows, and the chips count what it shows', async () => {
+    it('Select newer and missing picks only those the date shows, and the chips count what it shows', async () => {
       const { onAdd } = setup({ source: DATED_SOURCE });
       await listed();
       expect(chip(/^New on Acme · Dev 3$/)).toBeInTheDocument();
@@ -151,7 +272,7 @@ describe('CompareView', () => {
       expect(chip(/^New on Acme · Dev 3$/)).toBeInTheDocument();
       expect(chip(/^Changed 0$/)).toBeInTheDocument();
       expect(chip(/^Only on Acme · QA 0$/)).toBeInTheDocument();
-      fireEvent.click(screen.getByRole('button', { name: 'Select all new and changed' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Select newer and missing' }));
       fireEvent.click(screen.getByRole('button', { name: 'Add 3 to the list' }));
       expect(onAdd).toHaveBeenCalledWith([
         { itemPath: `${R}/Home/News`, scope: 'ItemAndDescendants', mergeStrategy: 'KeepExistingItem' },
@@ -277,7 +398,7 @@ describe('CompareView', () => {
     const { calls } = setup();
     fireEvent.change(screen.getByLabelText('Compare from'), { target: { value: `${R}/Home` } });
     fireEvent.keyDown(screen.getByLabelText('Compare from'), { key: 'Enter' });
-    const walk = () => calls.filter((c) => !isHistory(c.params));
+    const walk = () => calls.filter((c) => c.key === GQL && !isHistory(c.params));
     await waitFor(() => expect(walk().length).toBeGreaterThan(0));
     expect((walk()[0] as any).params.body.query).toContain(`"${R}/Home"`);
   });

@@ -6,7 +6,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { COMPARE_LIMIT, changedSince, compareTrees, rowsFor, startOfDay, type CompareItem, type CompareStatus } from '@/lib/compare';
 import { lastTransferFrom, loadHistory, type HistoryEntry } from '@/lib/history';
-import type { Env, SdkClient } from '@/lib/sdk';
+import { fetchSiteRoots, type Env, type SdkClient, type SiteRoot } from '@/lib/sdk';
 import type { DataTree } from '@/lib/transfer';
 import { cn } from '@/lib/utils';
 import { useEffect, useRef, useState } from 'react';
@@ -15,10 +15,14 @@ type Props = {
   client: SdkClient;
   source: Env;
   target: Env;
-  /** Where to start; `/sitecore/content` when left out. */
+  /** Where to start; `/sitecore/content` when left out (in `auto`, the first site's root when there is one). */
   initialPath?: string;
   /** Receives the queue rows for the picked items. */
   onAdd(rows: DataTree[]): void;
+  /** Compares on mount, then ticks what Select newer and missing would. */
+  auto?: boolean;
+  /** Offers Transfer N items, which sends the picked items' rows here. */
+  onTransfer?(rows: DataTree[]): void;
   limit?: number;
 };
 
@@ -43,10 +47,13 @@ const covers = (items: DataTree[], path: string) =>
   items.some((t) => pathKey(path) === pathKey(t.itemPath) || pathKey(path).startsWith(`${pathKey(t.itemPath)}/`));
 
 const PICKABLE = (s: CompareStatus) => s === 'new' || s === 'changed';
+// Missing on the target, or changed with the source edited last. A changed item newer on the target (or with no
+// __Updated on a side) isn't: sending it would overwrite someone's edit there.
+const NEWER = (i: CompareItem) => i.status === 'new' || (i.status === 'changed' && i.newer === 'source');
 const BTN = 'h-9 rounded-lg px-3 pointer-coarse:h-11';
 
 /** Compares a section of the source with the target and turns the picked new and changed items into queue rows. */
-export function CompareView({ client, source, target, initialPath, onAdd, limit = COMPARE_LIMIT }: Props) {
+export function CompareView({ client, source, target, initialPath, onAdd, auto, onTransfer, limit = COMPARE_LIMIT }: Props) {
   const [root, setRoot] = useState(initialPath ?? '/sitecore/content');
   const [state, setState] = useState<State>({ status: 'idle' });
   const [shown, setShown] = useState<Set<CompareStatus>>(new Set(['new', 'changed', 'other', 'onlyTarget']));
@@ -58,20 +65,36 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
   // The last successful transfer from this source into the target, from the target's history. History that can't be
   // read leaves the date empty.
   const [last, setLast] = useState<HistoryEntry>();
+  // Whether that read is over (found, not found or failed): `auto` waits for it before ticking, so the date applies.
+  const [historyRead, setHistoryRead] = useState(false);
   useEffect(() => {
     let alive = true;
-    loadHistory(client, target).then(
-      (entries) => {
-        const e = lastTransferFrom(entries, source);
-        if (!alive || !e) return;
-        setLast(e);
-      },
-      () => {},
-    );
+    loadHistory(client, target)
+      .then(
+        (entries) => {
+          const e = lastTransferFrom(entries, source);
+          if (alive && e) setLast(e);
+        },
+        () => {},
+      )
+      .finally(() => alive && setHistoryRead(true));
     return () => {
       alive = false;
     };
   }, [client, source, target]);
+  // The source's sites for Start from; null while listing. The Sites API's shapes aren't verified live: if it fails
+  // or lists nothing, only the path box shows.
+  const [sites, setSites] = useState<SiteRoot[] | null>(null);
+  useEffect(() => {
+    let alive = true;
+    fetchSiteRoots(client, source).then(
+      (s) => alive && setSites(s),
+      () => alive && setSites([]),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [client, source]);
   // The changed items whose field diff is open.
   const [opened, setOpened] = useState<Set<string>>(new Set());
   // The comparison in progress; a result from any other (stopped or replaced) one is ignored.
@@ -86,9 +109,12 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
     same: 'Same',
   };
 
-  const compare = async () => {
-    const path = root.trim();
+  // Whether a comparison was started, by `auto` or the author: `auto` starts one only if none was.
+  const started = useRef(false);
+  const compare = async (from = root) => {
+    const path = from.trim();
     if (!path) return;
+    started.current = true;
     run.current?.abort();
     const ctrl = new AbortController();
     run.current = ctrl;
@@ -110,6 +136,15 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
       if (mine()) run.current = null;
     }
   };
+  // `auto`: compares once on mount, from the given path or, once the sites are listed, the first site's root.
+  useEffect(() => {
+    if (!auto || started.current || (initialPath === undefined && sites === null)) return;
+    const from = initialPath ?? sites?.[0]?.path ?? '/sitecore/content';
+    setRoot(from);
+    void compare(from);
+    // compare is a fresh function each render; this only runs once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auto, initialPath, sites]);
   // Stops at once: requests already sent finish on their own and are ignored.
   const stop = () => {
     run.current?.abort();
@@ -123,10 +158,19 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
   const lastDay = last && covers(last.items, done?.root ?? root.trim()) ? localDate(new Date(last.at)) : '';
   const since = chosenSince ?? lastDay;
   const stamp = startOfDay(since);
-  // The items the date lets through (all of them without one): the chip counts and Select all go by it too. An item
+  // The items the date lets through (all of them without one): the chip counts and Select newer and missing go by it too. An item
   // new on the source always shows: whenever it was last edited, the target doesn't have it.
   const dated = (stamp ? done?.items.filter((i) => i.status === 'new' || changedSince(i, stamp)) : done?.items) ?? [];
   const count = (s: CompareStatus) => dated.filter((i) => i.status === s).length;
+  const newer = dated.filter(NEWER);
+  // `auto` ticks them once per comparison, after the history read settles so the Changed since date has applied.
+  // Render-phase, like a derived reset: the author can untick any afterwards. Picks the author made while the history
+  // was still loading stay as they are.
+  const [ticked, setTicked] = useState<typeof done>(null);
+  if (auto && done && historyRead && ticked !== done) {
+    setTicked(done);
+    if (picked.size === 0) setPicked(new Set(newer.map((i) => i.path)));
+  }
   // Then the statuses that are on. ponytail: the list stays flat, so a shown child keeps its indent when its parent is hidden.
   const visible = dated.filter((i) => shown.has(i.status));
   // Over every item, so the controls (and the date) stay even when the date hides them all.
@@ -143,6 +187,25 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
     <section className="flex min-w-0 flex-col overflow-hidden rounded-[14px] border bg-white">
       <div className="flex flex-col gap-2.5 border-b px-4 py-3.5">
         <h2 className="text-[15px] font-semibold break-words">{`Compare ${source.name} with ${target.name}`}</h2>
+        {!!sites?.length && (
+          <label className="flex items-center gap-2 text-sm">
+            <span className="text-muted-foreground shrink-0">Start from</span>
+            <select
+              value={sites.some((s) => s.path === root) ? root : ''}
+              onChange={(e) => setRoot(e.target.value)}
+              className="focus-visible:ring-primary/50 h-9 min-w-0 flex-1 rounded-lg border bg-white px-2 text-sm outline-none focus-visible:ring-[3px] pointer-coarse:h-11"
+            >
+              <option value="" disabled>
+                Pick a site
+              </option>
+              {sites.map((s) => (
+                <option key={s.path} value={s.path}>
+                  {s.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
         <div className="flex gap-2">
           <Input
             aria-label="Compare from"
@@ -156,7 +219,7 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
               Stop
             </Button>
           ) : (
-            <Button type="button" variant="outline" size="sm" className="h-10 rounded-lg px-3.5 pointer-coarse:h-11" disabled={!root.trim()} onClick={compare}>
+            <Button type="button" variant="outline" size="sm" className="h-10 rounded-lg px-3.5 pointer-coarse:h-11" disabled={!root.trim()} onClick={() => compare()}>
               Compare
             </Button>
           )}
@@ -190,8 +253,11 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
             <AlertDescription className="break-words">{`Couldn't compare: ${state.error}`}</AlertDescription>
           </Alert>
         )}
-        {done && differences === 0 && (
-          <p role="status" className="text-success-700 px-1 text-sm font-medium">{`No differences under ${done.root}.`}</p>
+        {done && auto && historyRead && newer.length === 0 ? (
+          <p role="status" className="text-success-700 px-1 text-sm font-medium">{stamp ? `Nothing newer or missing under ${done.root} since ${since}.` : `Nothing to send: ${target.name} is up to date under ${done.root}.`}</p>
+        ) : (
+          done &&
+          differences === 0 && <p role="status" className="text-success-700 px-1 text-sm font-medium">{`No differences under ${done.root}.`}</p>
         )}
         {done && differences > 0 && (
           <>
@@ -219,14 +285,8 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
               <p className="text-muted-foreground text-sm">{`Showing the first ${limit.toLocaleString()} items. Compare a smaller section to see the rest.`}</p>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className={BTN}
-                onClick={() => setPicked(new Set(dated.filter((i) => PICKABLE(i.status)).map((i) => i.path)))}
-              >
-                Select all new and changed
+              <Button type="button" variant="outline" size="sm" className={BTN} onClick={() => setPicked(new Set(newer.map((i) => i.path)))}>
+                Select newer and missing
               </Button>
               {/* Adds to what's picked, so picks made under another date or filter stay. */}
               <Button
@@ -239,8 +299,14 @@ export function CompareView({ client, source, target, initialPath, onAdd, limit 
               >
                 Pick all shown
               </Button>
+              {onTransfer && (
+                <Button type="button" size="sm" className={BTN} disabled={picked.size === 0} onClick={() => onTransfer(rowsFor(done.items, picked))}>
+                  {`Transfer ${picked.size} ${picked.size === 1 ? 'item' : 'items'}`}
+                </Button>
+              )}
               <Button
                 type="button"
+                variant={onTransfer ? 'outline' : 'default'}
                 size="sm"
                 className={BTN}
                 disabled={picked.size === 0}
