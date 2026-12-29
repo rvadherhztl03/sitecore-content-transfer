@@ -109,6 +109,23 @@ describe('CompareView', () => {
     expect(screen.getByRole('button', { name: 'Add 0 to the list' })).toBeDisabled();
   });
 
+  it('searches the results by name or path, keeping picks it hides', async () => {
+    setup();
+    compare();
+    await screen.findByRole('list', { name: 'Differences' });
+    fireEvent.click(screen.getByRole('button', { name: 'Select newer and missing' }));
+    const search = screen.getByRole('searchbox', { name: 'Search compared items' });
+    fireEvent.change(search, { target: { value: 'NEWS' } });
+    expect(screen.getByRole('checkbox', { name: `Pick ${R}/Home/News` })).toBeChecked();
+    expect(screen.queryByRole('checkbox', { name: `Pick ${R}/Data` })).not.toBeInTheDocument();
+    // Data is hidden, not unpicked.
+    expect(screen.getByRole('button', { name: 'Add 3 to the list' })).toBeEnabled();
+    fireEvent.change(search, { target: { value: 'zzz' } });
+    expect(screen.getByText('No shown items match "zzz".')).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: '' } });
+    expect(screen.getByRole('checkbox', { name: `Pick ${R}/Data` })).toBeChecked();
+  });
+
   it('a single pick adds just that item', async () => {
     const { onAdd } = setup();
     compare();

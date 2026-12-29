@@ -167,12 +167,15 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
   // Render-phase, like a derived reset: the author can untick any afterwards. Picks the author made while the history
   // was still loading stay as they are.
   const [ticked, setTicked] = useState<typeof done>(null);
+  const [search, setSearch] = useState('');
   if (auto && done && historyRead && ticked !== done) {
     setTicked(done);
     if (picked.size === 0) setPicked(new Set(newer.map((i) => i.path)));
   }
   // Then the statuses that are on. ponytail: the list stays flat, so a shown child keeps its indent when its parent is hidden.
-  const visible = dated.filter((i) => shown.has(i.status));
+  // And the search: by name or path, case-insensitive. Picks stay when it hides them.
+  const q = search.trim().toLowerCase();
+  const visible = dated.filter((i) => shown.has(i.status) && (!q || i.name.toLowerCase().includes(q) || i.path.toLowerCase().includes(q)));
   // Over every item, so the controls (and the date) stay even when the date hides them all.
   const differences = done?.items.filter((i) => i.status !== 'same').length ?? 0;
   const toggle = <T,>(set: Set<T>, value: T) => {
@@ -281,6 +284,14 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
               <span className="text-muted-foreground">Changed since</span>
               <Input type="date" className="w-auto rounded-lg text-sm pointer-coarse:h-11" value={since} onChange={(e) => setSince(e.target.value)} />
             </label>
+            <Input
+              type="search"
+              aria-label="Search compared items"
+              placeholder="Search by item name or path"
+              className="rounded-lg text-sm pointer-coarse:h-11"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
             {done.truncated && (
               <p className="text-muted-foreground text-sm">{`Showing the first ${limit.toLocaleString()} items. Compare a smaller section to see the rest.`}</p>
             )}
@@ -325,7 +336,10 @@ export function CompareView({ client, source, target, initialPath, onAdd, auto, 
                 </span>
               )}
             </div>
-            {stamp && visible.length === 0 && done.items.some((i) => shown.has(i.status)) && (
+            {q && visible.length === 0 && (
+              <p role="status" className="text-muted-foreground px-1 text-sm">{`No shown items match "${search.trim()}".`}</p>
+            )}
+            {!q && stamp && visible.length === 0 && done.items.some((i) => shown.has(i.status)) && (
               <p role="status" className="text-muted-foreground px-1 text-sm">{`No shown items were updated on ${source.name} since ${since}.`}</p>
             )}
             <ul aria-label="Differences" className="flex max-h-[520px] flex-col overflow-y-auto rounded-xl border">
